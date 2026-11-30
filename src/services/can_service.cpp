@@ -18,6 +18,8 @@
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
+#include <freertos/queue.h>
+#include <freertos/task.h>
 #include <nvs.h>
 #include <stdio.h>
 #include <string.h>
@@ -32,6 +34,46 @@ static uint32_t          s_rx    = 0;
 static uint32_t          s_drop  = 0;
 static uint32_t          s_kbps  = CAN_BITRATE_DEFAULT_KBPS;
 static SemaphoreHandle_t s_mutex = NULL;
+
+/* ── canlı akış ─────────────────────────────────────────────────────────────── */
+typedef struct { uint32_t ms; uint32_t id; uint8_t ext, dlc; uint8_t d[8]; } stream_item_t;
+static QueueHandle_t s_sq      = NULL;     /* 512 x 16 bayt */
+static TaskHandle_t  s_stask   = NULL;
+static volatile bool s_stream  = false;
+static uint32_t      s_sdrop   = 0;
+
+static void stream_task(void* arg)
+{
+    (void)arg;
+    static char buf[2048];
+    for (;;) {
+        stream_item_t it;
+        if (xQueueReceive(s_sq, &it, pdMS_TO_TICKS(200)) != pdTRUE) { if (!s_stream) { s_stask = NULL; vTaskDelete(NULL); } continue; }
+        int n = 0;
+        do {
+            n += snprintf(buf + n, sizeof(buf) - n, "CAN,%lu,0x%08lX,%u,%u,", (unsigned long)it.ms, (unsigned long)it.id, it.ext, it.dlc);
+            for (int i = 0; i < it.dlc && n < (int)sizeof(buf) - 4; i++) n += snprintf(buf + n, sizeof(buf) - n, "%02X%s", it.d[i], i + 1 < it.dlc ? " " : "");
+            buf[n++] = '\n';
+        } while (n < (int)sizeof(buf) - 64 && xQueueReceive(s_sq, &it, 0) == pdTRUE);   /* toplu yaz */
+        fwrite(buf, 1, (size_t)n, stdout); fflush(stdout);
+    }
+}
+
+esp_err_t can_service_stream(bool on)
+{
+    if (on == s_stream) return ESP_OK;
+    if (on) {
+        if (!s_sq) s_sq = xQueueCreate(512, sizeof(stream_item_t));
+        if (!s_sq) return ESP_ERR_NO_MEM;
+        xQueueReset(s_sq); s_sdrop = 0; s_stream = true;
+        if (!s_stask && xTaskCreatePinnedToCore(stream_task, "can_stream", 4096, NULL, 3, &s_stask, 1) != pdPASS) { s_stream = false; return ESP_FAIL; }
+    } else {
+        s_stream = false;   /* görev kuyruğu boşaltıp kendini bitirir */
+    }
+    return ESP_OK;
+}
+bool     can_service_stream_on(void)      { return s_stream; }
+uint32_t can_service_stream_dropped(void) { return s_sdrop; }
 
 esp_err_t can_service_init(void)
 {
@@ -71,6 +113,11 @@ void can_service_ingest(uint32_t id, bool ext, const uint8_t* data, uint8_t dlc)
     slot->last_us = esp_timer_get_time();
     slot->count++;
     xSemaphoreGive(s_mutex);
+    if (s_stream && s_sq) {
+        stream_item_t it = { (uint32_t)(slot->last_us / 1000), id, (uint8_t)(ext ? 1 : 0), dlc, {0} };
+        if (dlc && data) memcpy(it.d, data, dlc);
+        if (xQueueSend(s_sq, &it, 0) != pdTRUE) s_sdrop++;
+    }
 }
 
 size_t can_service_snapshot(can_frame_t* out, size_t max)

@@ -28,6 +28,10 @@ extern "C" {
 /** GATT servisini kaydet — ble_svc_gatt_init() SONRASI, host task ÖNCESİ. */
 esp_err_t ble_cmd_gatt_register(void);
 
+/** Bir satırı bağlı BLE istemcisine TX notify ile yaz (MTU'ya göre parçalı). Bağlantı/abone yoksa
+ *  sessizce geçer. command_service `set ble ayna on` iken USB komut yanıtlarını buraya da verir. */
+void ble_cmd_notify_line(const char* line);
+
 #ifdef __cplusplus
 }
 #endif

@@ -86,10 +86,23 @@ static void R(const char* fmt, ...)
     if (s_reply) s_reply(buf, s_reply_ctx);
 }
 
+#if defined(BOARD_VARIANT_LCD128) || defined(BOARD_VARIANT_NAR)
+#include "ble_cmd_service.h"
+#define CMD_BLE_AYNA 1
+#else
+#define CMD_BLE_AYNA 0
+#endif
+/* USB'den gelen komutun yanıtı BLE istemcisine de yazılsın mı (`set ble ayna on`; kalıcı değil).
+ * Tabletten BLE ile izleyip komutu USB'den (Corezzle CAN) verenler için. */
+static bool s_ble_ayna = false;
+
 static void serial_reply(const char* line, void* ctx)
 {
     (void)ctx;
     printf("%s\n", line);
+#if CMD_BLE_AYNA
+    if (s_ble_ayna) ble_cmd_notify_line(line);
+#endif
 }
 
 /* ── İsim → APP_ID eşlemesi ─────────────────────────────────────────────── */
@@ -164,6 +177,11 @@ static void cmd_help(void)
     R("[cmd]   get piezo   (titresim sensoru teshis: pin seviyesi + darbe sayaci)");
     R("[cmd]   piezo capture [sn] [hz]   (A modu: ham analog dalga -> nabiz/solunum deneyi)");
     R("[cmd]   can inject 0xID,b0,..,b7 | can stats | can dump [n] | can clear | can json   (ham CAN; cihaz cozmez)");
+    R("[cmd]   can obd <pid> [mod=01] | can send 0xID,b0,..,b7   (OBD-II sorgusu 0x7DF -> cevap 0x7E8; orn. can obd 0C devir, 0D hiz)");
+    R("[cmd]   can scan [sn=4]   (hat hizini bul: 500/250/125/1000 listen-only dinlenir, bulunan kalici yazilir)");
+    R("[cmd]   can selftest   (MASA testi, araca bagli DEGILKEN: TX -> alici-verici -> RX yolu calisiyor mu)");
+    R("[cmd]   set ble ayna on|off | get ble ayna   (USB komutlarinin cevabini BLE'ye de yaz; kalici degil)");
+    R("[cmd]   can stream on|off   (her frame'i aninda seri porta yaz: CAN,<ms>,<0xID>,<ext>,<dlc>,<baytlar>; masaustu arayuzu icin)");
     R("[cmd]   mic capture [sn=10] [hz=1000] [kanal=1] [varyant=0]   (ES7210 ham ses; varyant 1/2 = esp-bsp kodek dizisi)");
     R("[cmd]   mic raw [sn=10] [kanal=3] [bit=24] [varyant=0]   (48 kHz ikili akis; varyant 3 = HPF kapali; tools/mic_raw.py okur)");
     R("[cmd]   mic sdrec [sn=10] [kanal=3] [bit=24] [varyant=0]   (yalniz SD karta WAV: /sdcard/KAYIT/K######.WAV; mic raw da kart varsa SD'ye kopyalar)");
@@ -173,7 +191,7 @@ static void cmd_help(void)
     R("[cmd]   mem | mem peek <hex> [n=8] | mem bit <hex> [tur=1000] | mem psram [bekle_sn=2]   (bellek teshisi: butunluk, hucre yaz/oku, PSRAM tarama)");
     R("[cmd]   imu status | imu events [sn=10] | imu apex <ped|tilt|smd|ff|lowg|wom> on|off");
     R("[cmd]   imu wom <mg> | imu tilt <0-3:0/2/4/6 s> | imu smd <0-4> | imu ff <min 0-15> <max 0-15> | imu lowg <peak 0-31> <time 0-7>");
-    R("[cmd]   set can bitrate 125|250|500|1000 | get can   (TWAI icin ENABLE_CAN=1 + transceiver gerekir)");
+    R("[cmd]   set can bitrate 125|250|500|1000 | set can tx on|off|force | get can   (varsayilan LISTEN-ONLY; obd/send icin once tx on)");
 }
 
 static void cmd_info(void)
@@ -453,24 +471,91 @@ static void cmd_get(const char* param);   /* ileri bildirim: can stats → get c
 /* ── can inject|stats|dump|clear|json ────────────────────────────────────────
  * inject: "0xID,b0,..,b7" — transceiver olmadan boru hattını (tablo → telemetri →
  * sunucu) sürmek için. Enjekte edilen frame tabloda gerçek frame gibi durur. */
-static void cmd_can_inject(char* arg)
+/* "0xID,b0,..,b7" → kimlik + veri. inject ve send ortak. */
+static bool parse_can_frame(char* arg, uint32_t* id_out, uint8_t* data, uint8_t* dlc_out, bool* ext_out)
 {
-    if (!arg) { R("[cmd] ERR: can inject 0xID,b0,..,b7"); return; }
+    if (!arg) { R("[cmd] ERR: biçim 0xID,b0,..,b7"); return false; }
     char* save = NULL;
     char* tok = strtok_r(arg, ",", &save);
-    if (!tok) { R("[cmd] ERR: kimlik yok"); return; }
+    if (!tok) { R("[cmd] ERR: kimlik yok"); return false; }
     char* end = NULL;
     unsigned long id = strtoul(tok, &end, 0);     /* 0x ile hex, yoksa ondalik */
-    if (end == tok || id > 0x1FFFFFFFUL) { R("[cmd] ERR: kimlik gecersiz '%s'", tok); return; }
-    uint8_t data[8]; uint8_t dlc = 0;
+    if (end == tok || id > 0x1FFFFFFFUL) { R("[cmd] ERR: kimlik gecersiz '%s'", tok); return false; }
+    uint8_t dlc = 0;
     while (dlc < 8 && (tok = strtok_r(NULL, ",", &save)) != NULL) {
         unsigned long b = strtoul(tok, &end, 16);
-        if (end == tok || b > 0xFF) { R("[cmd] ERR: bayt gecersiz '%s' (hex 00-FF)", tok); return; }
+        if (end == tok || b > 0xFF) { R("[cmd] ERR: bayt gecersiz '%s' (hex 00-FF)", tok); return false; }
         data[dlc++] = (uint8_t)b;
     }
-    bool ext = id > 0x7FF;
-    can_service_ingest((uint32_t)id, ext, data, dlc);
-    R("[cmd] OK: can inject id=0x%08lX ext=%d dlc=%u", id, ext ? 1 : 0, (unsigned)dlc);
+    *id_out = (uint32_t)id; *dlc_out = dlc; *ext_out = id > 0x7FF;
+    return true;
+}
+
+static void cmd_can_inject(char* arg)
+{
+    uint32_t id; uint8_t data[8]; uint8_t dlc; bool ext;
+    if (!parse_can_frame(arg, &id, data, &dlc, &ext)) return;
+    can_service_ingest(id, ext, data, dlc);
+    R("[cmd] OK: can inject id=0x%08lX ext=%d dlc=%u", (unsigned long)id, ext ? 1 : 0, (unsigned)dlc);
+}
+
+/* Gönderimden sonra gelen OBD cevaplarını (0x7E8-0x7EF) yaz: 600 ms bekle, tabloda taze olanları listele. */
+static void can_print_obd_replies(void)
+{
+    vTaskDelay(pdMS_TO_TICKS(600));
+    static can_frame_t snap[CAN_ID_TABLE_SIZE];
+    size_t n = can_service_snapshot(snap, CAN_ID_TABLE_SIZE);
+    int64_t now = esp_timer_get_time(); int k = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (snap[i].ext || snap[i].id < 0x7E8 || snap[i].id > 0x7EF) continue;
+        if (now - snap[i].last_us > 1500000) continue;
+        char line[64]; can_service_format_frame(&snap[i], line, sizeof(line));
+        R("[cmd]   cevap %s", line); k++;
+    }
+    if (!k) R("[cmd]   cevap yok (1,5 sn icinde 0x7E8-0x7EF gelmedi: kontak? hiz? gateway?)");
+    R("[cmd] OK: obd bitti (%d cevap)", k);   /* komutun sonu: arayuz bu satiri bekler */
+}
+
+/* can send 0xID,b0,..,b7 — tek frame gönder (transceiver + ENABLE_CAN=1 gerekir) */
+static void cmd_can_send(char* arg)
+{
+    uint32_t id; uint8_t data[8]; uint8_t dlc; bool ext;
+    if (!parse_can_frame(arg, &id, data, &dlc, &ext)) return;
+    esp_err_t e = can_twai_send(id, ext, data, dlc);
+    if (e == ESP_ERR_NOT_ALLOWED) { R("[cmd] ERR: gonderim kapali (listen-only). Once: set can tx on"); return; }
+    if (e == ESP_ERR_INVALID_RESPONSE) {
+        can_twai_counters_t c; bool ok = can_twai_counters(&c) == ESP_OK;
+        R("[cmd] ERR: can send: hat onaylamadi, ACK yok / bit hatasi (TEC=%lu). Masada dogrulayin: can selftest", ok ? (unsigned long)c.tx_err : 0UL);
+        return;
+    }
+    if (e != ESP_OK) { R("[cmd] ERR: can send: %s", esp_err_to_name(e)); return; }
+    R("[cmd] OK: can send id=0x%08lX dlc=%u", (unsigned long)id, (unsigned)dlc);
+}
+
+/* can obd <pid_hex> [mod_hex=01] — OBD-II istegi: 0x7DF, [02 mod pid 00 00 00 00 00]. Cevap 0x7E8+ (41 pid ...).
+ * Ornek: can obd 0C (devir), 0D (hiz), 05 (sogutma sivisi), 00 (desteklenen PID'ler). */
+static void cmd_can_obd(const char* pid_s, const char* mode_s)
+{
+    if (!pid_s) { R("[cmd] ERR: can obd <pid hex> [mod hex=01]   (orn. can obd 0C)"); return; }
+    char* end = NULL;
+    unsigned long pid = strtoul(pid_s, &end, 16);
+    if (end == pid_s || pid > 0xFF) { R("[cmd] ERR: pid gecersiz '%s'", pid_s); return; }
+    unsigned long mode = mode_s ? strtoul(mode_s, NULL, 16) : 0x01;
+    if (mode > 0xFF) mode = 0x01;
+    uint8_t d[8] = { 0x02, (uint8_t)mode, (uint8_t)pid, 0, 0, 0, 0, 0 };
+    esp_err_t e = can_twai_send(0x7DF, false, d, 8);
+    if (e == ESP_ERR_NOT_ALLOWED) { R("[cmd] ERR: gonderim kapali (listen-only). Once pasif dinlemede frame gor, sonra: set can tx on"); return; }
+    if (e == ESP_ERR_INVALID_RESPONSE) {
+        /* Son satır ERR olmalı: arayüz ilk OK/ERR satırını komutun sonu sayar. */
+        can_twai_counters_t c; bool ok = can_twai_counters(&c) == ESP_OK;
+        R("[cmd]   kabloyu aractan ayirip masada sinayin: can selftest  (alici-verici Rs/STBY ayagi, TX hatti)");
+        R("[cmd] ERR: can obd: istek hatta onaylanmadi, ACK yok / bit hatasi (TEC=%lu bus_err=%lu)",
+          ok ? (unsigned long)c.tx_err : 0UL, ok ? (unsigned long)c.bus_err : 0UL);
+        return;
+    }
+    if (e != ESP_OK) { R("[cmd] ERR: can obd gonderilemedi: %s", esp_err_to_name(e)); return; }
+    R("[cmd] .. OBD istek 0x7DF [02 %02lX %02lX] gonderildi, cevap bekleniyor...", mode, pid);
+    can_print_obd_replies();
 }
 
 static void cmd_can_dump(const char* ns)
@@ -489,11 +574,60 @@ static void cmd_can_dump(const char* ns)
     R("[cmd] OK: %u kimlik listelendi (en taze ustte)", (unsigned)n);
 }
 
+/* can scan [sn=4] — listen-only'de 500/250/125/1000 kbit/s sirayla dinlenir; frame gelen hiz secilip NVS'e
+ * yazilir ve o hizda kalinir. Hatta gorunmez. Bulunamazsa eski hiza donulur. */
+static void cmd_can_scan(const char* sn_s)
+{
+    int sn = sn_s ? atoi(sn_s) : 4; if (sn < 2) sn = 2; if (sn > 30) sn = 30;
+    if (!can_twai_running()) { R("[cmd] ERR: TWAI calismiyor (ENABLE_CAN / transceiver)"); return; }
+    const uint32_t hizlar[] = { 500, 250, 125, 1000 };
+    uint32_t eski = can_twai_bitrate(), bulunan = 0, en_cok = 0;
+    R("[cmd] can scan: her hiz %d sn, listen-only (hatta gorunmez)...", sn);
+    for (size_t i = 0; i < sizeof(hizlar) / sizeof(hizlar[0]); i++) {
+        if (can_twai_restart(hizlar[i]) != ESP_OK) { R("[cmd]   %4lu kbit/s: kurulamadi", (unsigned long)hizlar[i]); continue; }
+        can_stats_t a; can_service_stats(&a);
+        vTaskDelay(pdMS_TO_TICKS(sn * 1000));
+        can_stats_t b; can_service_stats(&b);
+        uint32_t fark = b.rx_total - a.rx_total;
+        can_twai_counters_t c; bool cok = (can_twai_counters(&c) == ESP_OK);
+        R("[cmd]   %4lu kbit/s: %lu frame%s", (unsigned long)hizlar[i], (unsigned long)fark,
+          cok && c.bus_err ? " (hata var)" : "");
+        if (fark > en_cok) { en_cok = fark; bulunan = hizlar[i]; }
+    }
+    if (bulunan) {
+        can_service_set_bitrate(bulunan);
+        can_twai_restart(bulunan);
+        R("[cmd] OK: hat %lu kbit/s (%lu frame/%d sn). Kalici yazildi, bu hizda dinleniyor. Sorgu icin: set can tx on",
+          (unsigned long)bulunan, (unsigned long)en_cok, sn);
+    } else {
+        can_twai_restart(eski);
+        R("[cmd] ERR: hicbir hizda frame yok (kontak? CANH/CANL temas? GND?). %lu kbit/s'e donuldu", (unsigned long)eski);
+    }
+}
+
 static void cmd_can(char** save)
 {
     const char* sub = strtok_r(NULL, " \t", save);
-    if (!sub) { R("[cmd] ERR: can inject|stats|dump|clear|json"); return; }
+    if (!sub) { R("[cmd] ERR: can inject|send|obd|scan|selftest|stream|stats|dump|clear|json"); return; }
     if (strcasecmp(sub, "inject") == 0) { cmd_can_inject(strtok_r(NULL, " \t", save)); return; }
+    if (strcasecmp(sub, "send") == 0)   { cmd_can_send(strtok_r(NULL, " \t", save)); return; }
+    if (strcasecmp(sub, "scan") == 0)   { cmd_can_scan(strtok_r(NULL, " \t", save)); return; }
+    if (strcasecmp(sub, "selftest") == 0) {
+        char out[256];
+        R("[cmd]   can selftest: TX -> alici-verici -> RX yolu sinaniyor (araca BAGLI DEGILKEN)...");
+        esp_err_t e = can_twai_selftest(out, sizeof(out));
+        R("[cmd] %s: can selftest %s", e == ESP_OK ? "OK" : "ERR", out);
+        return;
+    }
+    if (strcasecmp(sub, "stream") == 0) {
+        const char* v = strtok_r(NULL, " \t", save); bool on;
+        if (!v || !parse_onoff(v, &on)) { R("[cmd] ERR: can stream on|off"); return; }
+        esp_err_t e = can_service_stream(on);
+        if (e == ESP_OK) R("[cmd] OK: can stream=%s (satir: CAN,<ms>,<0xID>,<ext>,<dlc>,<baytlar>)", on ? "on" : "off");
+        else R("[cmd] ERR: can stream: %s", esp_err_to_name(e));
+        return;
+    }
+    if (strcasecmp(sub, "obd") == 0)    { const char* a = strtok_r(NULL, " \t", save); cmd_can_obd(a, strtok_r(NULL, " \t", save)); return; }
     if (strcasecmp(sub, "dump") == 0)   { cmd_can_dump(strtok_r(NULL, " \t", save)); return; }
     if (strcasecmp(sub, "clear") == 0)  { can_service_clear(); R("[cmd] OK: can tablo bosaltildi"); return; }
     if (strcasecmp(sub, "stats") == 0)  { cmd_get("can"); return; }
@@ -506,7 +640,7 @@ static void cmd_can(char** save)
         R("[cmd] OK: %u karakter", (unsigned)n);
         return;
     }
-    R("[cmd] ERR: can inject|stats|dump|clear|json");
+    R("[cmd] ERR: can inject|send|obd|scan|selftest|stream|stats|dump|clear|json");
 }
 
 static void cmd_set(const char* param, const char* val, char** save)
@@ -538,10 +672,44 @@ static void cmd_set(const char* param, const char* val, char** save)
         set_rail(rname, on);
         return;
     }
+    /* "set can tx on|off|force" — gönderim (NORMAL mod) yalnız pasif dinlemede frame görüldükten sonra;
+     * force: hız doğrulanmadan aç (yalnız masa testi). Kalıcı değil. */
+    if (param && strcasecmp(param, "can") == 0 && val && strcasecmp(val, "tx") == 0) {
+        const char* v = strtok_r(NULL, " \t", save);
+        bool on = false;
+        if (!v) { R("[cmd] ERR: set can tx on|off|force"); return; }
+        if (strcasecmp(v, "force") == 0) on = true;
+        else if (!parse_onoff(v, &on)) { R("[cmd] ERR: set can tx on|off|force"); return; }
+        if (on && strcasecmp(v, "force") != 0) {
+            can_stats_t st; can_service_stats(&st);
+            can_twai_counters_t c; bool kirli = (can_twai_counters(&c) == ESP_OK) && (c.bus_err > 0 || c.rx_err > 0);
+            if (st.rx_total == 0 || kirli) {
+                R("[cmd] ERR: once pasif dinlemede frame gorulmeli (rx_total=%lu, bus_err=%lu). Hiz dogru mu? Zorlamak: set can tx force",
+                  (unsigned long)st.rx_total, (unsigned long)(kirli ? c.bus_err : 0));
+                return;
+            }
+        }
+        esp_err_t e = can_twai_set_tx(on);
+        if (e == ESP_OK) R("[cmd] OK: can tx=%s (%s)", on ? "on" : "off", on ? "NORMAL mod: ACK + gonderim" : "LISTEN-ONLY: hatta gorunmez");
+        else R("[cmd] ERR: can tx: %s", esp_err_to_name(e));
+        return;
+    }
+    /* "set ble ayna on|off" — USB komut yanıtlarını BLE'ye de yaz (kalıcı değil) */
+    if (param && strcasecmp(param, "ble") == 0 && val && strcasecmp(val, "ayna") == 0) {
+        const char* v = strtok_r(NULL, " \t", save); bool on;
+        if (!v || !parse_onoff(v, &on)) { R("[cmd] ERR: set ble ayna on|off"); return; }
+#if CMD_BLE_AYNA
+        s_ble_ayna = on;
+        R("[cmd] OK: ble ayna=%s (USB komut yanitlari %s)", on ? "on" : "off", on ? "BLE'ye de yaziliyor" : "yalniz USB'de");
+#else
+        R("[cmd] ERR: bu kartta BLE komut servisi yok");
+#endif
+        return;
+    }
     /* "set can bitrate <kbps>" — NVS, reboot gerekir */
     if (param && strcasecmp(param, "can") == 0) {
         const char* v = strtok_r(NULL, " \t", save);
-        if (!val || strcasecmp(val, "bitrate") != 0 || !v) { R("[cmd] ERR: set can bitrate 125|250|500|1000"); return; }
+        if (!val || strcasecmp(val, "bitrate") != 0 || !v) { R("[cmd] ERR: set can bitrate 125|250|500|1000 | set can tx on|off|force"); return; }
         long k = strtol(v, NULL, 10);
         if (can_service_set_bitrate((uint32_t)k) == ESP_OK) R("[cmd] OK: can bitrate=%ld kbps (kalici, reboot gerekli)", k);
         else R("[cmd] ERR: desteklenen hizlar 125/250/500/1000");
@@ -593,13 +761,28 @@ static void cmd_get(const char* param)
         return;
     }
     if (strcasecmp(param, "backend") == 0) { R("[cmd] OK: backend=%s", telemetry_service_get_backend()); return; }
+    if (strcasecmp(param, "ble") == 0) { R("[cmd] OK: ble ayna=%s", s_ble_ayna ? "on" : "off"); return; }
     if (strcasecmp(param, "can") == 0) {
         can_stats_t st; can_service_stats(&st);
         static const char* bs[] = { "stopped", "running", "bus-off", "recovering" };
         int b = can_twai_bus_state();
-        R("[cmd] OK: can bitrate=%lu kbps twai=%s rx_total=%lu distinct=%u/%u dropped=%lu",
+        R("[cmd] OK: can bitrate=%lu kbps twai=%s mod=%s rx_total=%lu distinct=%u/%u dropped=%lu stream=%s%s",
           (unsigned long)can_service_bitrate(), b < 0 ? (ENABLE_CAN ? "yok" : "derlenmedi (ENABLE_CAN=0)") : bs[b],
-          (unsigned long)st.rx_total, (unsigned)st.distinct, (unsigned)st.capacity, (unsigned long)st.dropped_full);
+          can_twai_tx_enabled() ? "NORMAL(tx on)" : "LISTEN-ONLY",
+          (unsigned long)st.rx_total, (unsigned)st.distinct, (unsigned)st.capacity, (unsigned long)st.dropped_full,
+          can_service_stream_on() ? "on" : "off", can_service_stream_dropped() ? " (akis kaybi var)" : "");
+        can_twai_counters_t c;
+        if (can_twai_counters(&c) == ESP_OK) {
+            /* Yorum: tx_err 128+ ve tx_failed artiyorsa frame hatta cikiyor ama kimse ACK vermiyor (transceiver/kablo/hiz).
+             * Hepsi 0 ve gonderim yapildiysa hat canli, cevap vermeyen arac tarafidir. */
+            R("[cmd]     hata: tx_err=%lu rx_err=%lu tx_failed=%lu rx_missed=%lu bus_err=%lu arb_lost=%lu tx_kuyruk=%lu%s",
+              (unsigned long)c.tx_err, (unsigned long)c.rx_err, (unsigned long)c.tx_failed, (unsigned long)c.rx_missed,
+              (unsigned long)c.bus_err, (unsigned long)c.arb_lost, (unsigned long)c.tx_queued,
+              c.tx_err >= 128 ? "  -> ACK YOK: transceiver/kablo/hiz" : "");
+        }
+        if (can_twai_koruma_sayisi())
+            R("[cmd]     tx korumasi %lu kez devreye girdi (hat gonderimi onaylamadi -> listen-only). Masada: can selftest",
+              (unsigned long)can_twai_koruma_sayisi());
         return;
     }
     if (strcasecmp(param, "tracker") == 0) {

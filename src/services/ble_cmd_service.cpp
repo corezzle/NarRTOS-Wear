@@ -8,8 +8,12 @@
  * NimBLE host'u kilitlerdi.) exec çekirdeği USB ile
  * paylaşılan mutex'le serileşir (command_service).
  *
- * Yanıt boyutu: notify payload'ı bağlantı MTU'suyla sınırlı (iOS tipik 185+).
- * Satırlar CMD_BLE_CHUNK'a kırpılır — komut yanıtları zaten kısa.
+ * Yanıt boyutu: notify payload'ı bağlantı MTU'suyla sınırlı (iOS tipik 185+, MTU istemeyen Android
+ * tabletlerde 23 → 20 bayt). 2026-11-30: satır artık kırpılmaz, MTU-3'lük parçalara
+ * bölünerek sırayla bildirilir; NimBLE tamponu doluysa (ENOMEM/EBUSY) kısa bekleyip yeniden denenir.
+ * Eskiden 20 baytlık MTU'da satır sessizce kırpılıyor, dolu tamponda düşüyordu.
+ * ble_cmd_notify_line(): USB'den gelen komutların yanıtını da bağlı BLE istemcisine yazar
+ * (`set ble ayna on`, command_service).
  */
 
 #if defined(BOARD_VARIANT_LCD128) || defined(BOARD_VARIANT_NAR)   /* 2026-11-09: NAR'da da (nabız/SD sonuçları telefondan) */
@@ -22,6 +26,7 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <freertos/queue.h>
+#include "ble_service.h"
 
 #include <nimble/ble.h>
 #include <host/ble_hs.h>
@@ -63,19 +68,42 @@ static int res_chr_access(uint16_t conn_handle, uint16_t attr_handle, struct ble
 }
 
 /* ── Yanıt sink'i: satırı TX characteristic'inden notify et ─────────────── */
+/* Bir satırı MTU'ya göre parçalayıp bildir. bekle=true: tampon doluysa 10 ms arayla en çok ~300 ms
+ * yeniden dene (NimBLE host görevinden çağrılırken false: host'u bekletmez). */
+static void ble_notify_satir(uint16_t conn, const char* line, bool bekle)
+{
+    if (conn == BLE_HS_CONN_HANDLE_NONE || s_tx_val_handle == 0 || !line) return;
+    uint16_t mtu = ble_att_mtu(conn);
+    size_t parca = mtu > 3 ? (size_t)(mtu - 3) : 20;
+    if (parca > CMD_BLE_CHUNK) parca = CMD_BLE_CHUNK;
+    size_t len = strlen(line), i = 0;
+    if (len == 0) return;
+    while (i < len) {
+        size_t n = len - i < parca ? len - i : parca;
+        int rc = -1;
+        for (int deneme = 0; deneme < (bekle ? 30 : 1); deneme++) {
+            struct os_mbuf* om = ble_hs_mbuf_from_flat(line + i, (uint16_t)n);
+            if (om) {
+                rc = ble_gatts_notify_custom(conn, s_tx_val_handle, om);   /* om her durumda tüketilir */
+                if (rc == 0) break;
+                if (rc != BLE_HS_ENOMEM && rc != BLE_HS_EBUSY) break;      /* abone değil / bağlantı yok: bırak */
+            }
+            vTaskDelay(pdMS_TO_TICKS(10));
+        }
+        if (rc != 0) { ESP_LOGW(TAG, "notify basarisiz rc=%d (satir kismen gitmedi)", rc); return; }
+        i += n;
+    }
+}
+
 static void ble_reply(const char* line, void* ctx)
 {
-    uint16_t conn = (uint16_t)(uintptr_t)ctx;
-    if (conn == BLE_HS_CONN_HANDLE_NONE || s_tx_val_handle == 0) return;
+    /* BLE yanıtı BLE'ye, seri yanıtı seriye (taşıyıcı izolasyonu); USB → BLE kopyası `set ble ayna`. */
+    ble_notify_satir((uint16_t)(uintptr_t)ctx, line, true);
+}
 
-    size_t len = strlen(line);
-    if (len > CMD_BLE_CHUNK) len = CMD_BLE_CHUNK;
-
-    struct os_mbuf* om = ble_hs_mbuf_from_flat(line, (uint16_t)len);
-    if (!om) return;
-    /* Abone değilse NimBLE sessizce düşürür; USB loguna zaten yazılmıyor —
-     * BLE yanıtı BLE'ye, seri yanıtı seriye (taşıyıcı izolasyonu). */
-    ble_gatts_notify_custom(conn, s_tx_val_handle, om);
+void ble_cmd_notify_line(const char* line)
+{
+    ble_notify_satir(ble_service_get_conn_handle(), line, true);
 }
 
 /* ── Komut işçisi: uzun komutlar (mic nabiz, sdrec) host task'ı bloklamasın ─ */
@@ -108,7 +136,7 @@ static int cmd_chr_access(uint16_t conn_handle, uint16_t attr_handle,
         ESP_LOGI(TAG, "cmd from phone: '%s'", line);
         ble_cmd_job_t job; memcpy(job.line, line, sizeof job.line); job.conn = conn_handle;
         if (!s_queue || xQueueSend(s_queue, &job, 0) != pdTRUE) {
-            ble_reply("[cmd] ERR: mesgul (onceki komut suruyor)", (void*)(uintptr_t)conn_handle);
+            ble_notify_satir(conn_handle, "[cmd] ERR: mesgul (onceki komut suruyor)", false);   /* host görevi: bekleme yok */
         }
         return 0;
     }

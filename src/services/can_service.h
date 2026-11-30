@@ -102,6 +102,13 @@ size_t can_service_format_frame(const can_frame_t* f, char* out, size_t cap);
  *  @return yazılan uzunluk; sığmazsa 0 */
 size_t can_service_json(char* out, size_t cap);
 
+/** Canlı akış: açıkken her frame seri porta bir satır olarak yazılır (masaüstü arayüzü için):
+ *    CAN,<ms>,<0xID 8 hane>,<ext 0|1>,<dlc>,<b0 b1 ...>
+ *  Ayrı görev yazar; alıcı görev beklemez. Kuyruk dolarsa frame atlanır (sayaç `can stats`'ta). Kalıcı değil. */
+esp_err_t can_service_stream(bool on);
+bool      can_service_stream_on(void);
+uint32_t  can_service_stream_dropped(void);
+
 /** Bit hızı (kbps): NVS'teki değer, yoksa CAN_BITRATE_DEFAULT_KBPS. */
 uint32_t  can_service_bitrate(void);
 esp_err_t can_service_set_bitrate(uint32_t kbps);   /* 125|250|500|1000, NVS'e yazar; reboot gerekir */

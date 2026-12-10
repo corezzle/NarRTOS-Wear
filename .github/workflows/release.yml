@@ -1,0 +1,117 @@
+# Builds the firmware on GitHub and attaches it to the GitHub Release of a tag.
+#
+# - Pushing a tag such as v0.3.0 builds that tag.
+# - "Run workflow" (Actions tab) builds an existing tag, e.g. v0.2.0, and adds the files
+#   to its release. Files with the same name are replaced.
+# - Tags with a "-" (v0.3.0-test, v0.3.0-rc1) get a pre-release.
+#
+# Files per board: <board>-manifest.json + its parts, a full image, plus boards.json and
+# SHA256SUMS for the whole release. Corezzle Imager reads these (see
+# scripts/github_release_assets.py).
+name: Release firmware
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to build, e.g. v0.2.0"
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
+
+jobs:
+  build:
+    name: Build ${{ matrix.board }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        # Boards published on GitHub. Add a board here to publish it.
+        board: [esp32s3_wearable, esp32s3_18inch, esp32s3_lcd128]
+    steps:
+      - name: Check tag name
+        run: |
+          case "$TAG" in
+            v[0-9]*) ;;
+            *) echo "::error::Tag must look like v0.3.0, got '$TAG'"; exit 1 ;;
+          esac
+
+      - name: Check out build scripts
+        uses: actions/checkout@v4
+        with:
+          path: ci
+
+      - name: Check out ${{ env.TAG }}
+        uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ env.TAG }}
+          path: fw
+
+      - name: Use current release scripts
+        # Older tags may not have the newest packaging scripts; use the ones from this workflow.
+        run: cp ci/scripts/release.py ci/scripts/github_release_assets.py fw/scripts/
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Cache PlatformIO
+        uses: actions/cache@v4
+        with:
+          path: ~/.platformio
+          key: pio-${{ runner.os }}-${{ hashFiles('fw/platformio.ini') }}
+          restore-keys: pio-${{ runner.os }}-
+
+      - name: Install PlatformIO
+        # esptool brings the Python packages that release.py needs to merge the full image.
+        run: pip install "platformio>=6.1,<7" "esptool>=4.5,<5"
+
+      - name: Build and package
+        working-directory: fw
+        run: python scripts/release.py --env "${{ matrix.board }}" --out "$GITHUB_WORKSPACE/out/${{ matrix.board }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: build-${{ matrix.board }}
+          path: out/${{ matrix.board }}
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: Attach to release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out build scripts
+        uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: build-*
+          path: parts
+
+      - name: Collect release files
+        run: python3 scripts/github_release_assets.py --tag "$TAG" --out dist parts/build-*
+
+      - name: Create release if missing, then upload
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            pre=""
+            case "$TAG" in *-*) pre="--prerelease" ;; esac
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag $pre \
+              --title "$TAG" --notes "NarRTOS Wear $TAG"
+          fi
+          gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --clobber

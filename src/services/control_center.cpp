@@ -11,20 +11,41 @@
  *   │  │  WiFi      │  │ Bluetooth  │    │  row 0
  *   │  └────────────┘  └────────────┘    │
  *   │  ┌────────────┐  ┌────────────┐    │
- *   │  │  Airplane  │  │ Flashlight │    │  row 1
+ *   │  │  Location  │  │ Do Not     │    │  row 1
+ *   │  │            │  │ Disturb    │    │
  *   │  └────────────┘  └────────────┘    │
+ *   │  │ Silent Mode│  │ Battery %  │    │  row 2
  *   ╰─────────────────────────────────────╯  ← bottom, rounded corners
+ *
+ * 2026-12-07 (Apple Control Center: https://support.apple.com/guide/watch/use-control-center-apd06bc15da1/watchos,
+ * Silent / DND: https://support.apple.com/guide/watch/silence-notifications-for-extended-periods-apd41eadfc95/watchos):
+ * işlevsiz "ses" kutusu → Silent Mode (çan / üstü çizili çan; açıkken kırmızı, bildirim titreşimi yok), işlevsiz
+ * fener (göz) kutusu → Do Not Disturb (ay; açıkken mor; bant / uyandırma / titreşim yok, Bildirim Merkezi'ne düşer).
+ * Fener çıkarıldı: ızgara 3×2 ve dikey bütçe dolu (509/522 px), 7. kutuya yer yok. Durum notif_prefs'te (NVS).
  *   ░░░░░░░░░░ semi-transparent backdrop ░░  ← tap here to close
+ *
+ * 2026-12-07 (watchOS 10+ hareketi): panel ALTTAN YUKARI girer (yan tuş), aynı yoldan aşağı çıkar (tuş, aşağı
+ * sürükleme, arka plana dokunma). Giriş / çıkış yay eğrisiyle (perde_yay.h: response 0,35 s, damping 0,85); aşağı
+ * sürüklerken panel parmağı izler, bırakınca hız yaya aktarılır. Hareket boyunca çizim kompozitörde
+ * (kompozitor_perde_*: arka plan + panel görüntüsü y ofsetiyle; karartma zemini kompozitörde açıklıkla orantılı);
+ * kompozitör reddederse LVGL çizer (eski yol, aynı eğri).
  */
 
 #include "control_center.h"
 #include "wifi_service.h"
+#include "ble_service.h"
+#include "location_service.h"
 #include "power_service.h"                 /* Session 34: ortak parlaklık seviyesi */
 #include "ui_service.h"                    /* swipe kilidi + g_swipe_dir */
 #include "../assets/sun_icons.h"
+#include "../assets/app_icons.h"       /* 2026-12-07: ay (DND), çan (Silent) */
+#include "notif_prefs.h"
 #include "../drivers/power/axp2101_driver.h"
 #include "../../include/wear_motion.h"
+#include "kompozitor.h"
+#include "perde_yay.h"
 #include <lvgl.h>
+#include <esp_attr.h>
 #include <esp_log.h>
 #include <esp_timer.h>
 #include <stdio.h>
@@ -36,7 +57,7 @@
  *   (extra 20 px at top hides the rounded corners above the screen edge)
  *
  * Panel open  y = -CC_PAD_TOP_EXTRA = -20   (top 20 px above screen)
- * Panel closed y = -(CC_PANEL_H + CC_PAD_TOP_EXTRA) = -522  (fully above screen)
+ * Panel closed y = CC_SCREEN_H = 502  (2026-12-07: fully BELOW screen; eskiden -522, üstte)
  *
  * Button grid math (width):
  *   CC_GRID_X = (410 - (2×170 + 20)) / 2 = 25
@@ -47,30 +68,14 @@
  *   + CC_EDIT_GAP (48) + CC_EDIT_H (54) + CC_PAD_BOTTOM (45) = 492 ≤ 502 ✓
  * ─────────────────────────────────────────────────────────────────────────── */
 
-#ifdef BOARD_VARIANT_LCD128
-/* 240×240 yuvarlak LCD (cihaz testi 2026-07-13: 410×502 ölçüler ekrana
- * sığmıyordu). 2 sütun × 3 satır korunur, tüm ölçüler ~0.55 ölçekli. */
-#define CC_SCREEN_W       240
-#define CC_SCREEN_H       240
-#define CC_PANEL_W        240
-#define CC_PANEL_H        240
-#elif defined(DISPLAY_VARIANT_18INCH)
-/* Session 34: 1.8" (368×448) kendi dalını aldı — daha önce 410×502
- * ölçülerine düşüyordu, panel ekrandan taşıyordu. */
-#define CC_SCREEN_W       368
-#define CC_SCREEN_H       448
-#define CC_PANEL_W        368
-#define CC_PANEL_H        448
-#else
 #define CC_SCREEN_W       410
 #define CC_SCREEN_H       502
 #define CC_PANEL_W        410
 #define CC_PANEL_H        502   /* full-screen panel (Apple Watch style) */
-#endif
 #define CC_PAD_TOP_EXTRA   20   /* hides top radius above screen edge */
 #define CC_PANEL_TOTAL_H  (CC_PANEL_H + CC_PAD_TOP_EXTRA)  /* = 522 */
 #define CC_PANEL_Y_OPEN   (-(int32_t)CC_PAD_TOP_EXTRA)     /* = -20  */
-#define CC_PANEL_Y_CLOSE  (-(int32_t)CC_PANEL_TOTAL_H)     /* = -522 */
+#define CC_PANEL_Y_CLOSE  ((int32_t)CC_SCREEN_H)           /* = 502: 2026-12-07 alttan girer (watchOS 10+) */
 
 /* Session 34: ızgaranın ALTINA parlaklık pill'i eklendi; dikey bütçe buna
  * göre yeniden dağıtıldı (aksi halde Edit butonu ekranın altına taşıyordu).
@@ -78,61 +83,25 @@
  *              yuvarlak ekranda ilk satır eskisiyle aynı y'de bırakıldı)
  *   368×448 : 20 + 40 + 3*76 + 2*12 + 14+56 + 20 + 48 + 18 = 468 ≤ 468 ✓
  *   410×502 : 20 + 40 + 3*85 + 2*15 + 14+56 + 20 + 54 + 20 = 509 ≤ 522 ✓ */
-#ifdef BOARD_VARIANT_LCD128
-#define CC_BTN_W           92
-#define CC_BTN_H           40   /* Session 34: 42 → 40, pill'e yer */
-#define CC_PAD_H           34   /* ilk satır ESKİSİYLE AYNI y'de kalsın (yuvarlak
-                                 * ekranda üst bant zaten dar; yukarı kaydırmak
-                                 * kutucukların köşesini bezel'e sokuyordu) */
-#define CC_PAD_BOTTOM       6
-#define CC_GAP_X           10
-#define CC_GAP_Y            4
-#elif defined(DISPLAY_VARIANT_18INCH)
-#define CC_BTN_W          152
-#define CC_BTN_H           76
-#define CC_PAD_H           40
-#define CC_PAD_BOTTOM      18
-#define CC_GAP_X           18
-#define CC_GAP_Y           12
-#else
 #define CC_BTN_W          170
 #define CC_BTN_H           85
 #define CC_PAD_H           40   /* top padding inside visible area (ikonlar tepeden ayrı) */
 #define CC_PAD_BOTTOM      20   /* bottom padding below Edit button */
 #define CC_GAP_X           20   /* horizontal gap between columns */
 #define CC_GAP_Y           15   /* vertical gap between rows */
-#endif
 #define CC_GRID_X         ((CC_PANEL_W - (2 * CC_BTN_W + CC_GAP_X)) / 2)  /* = 25 */
 /* LV_RADIUS_CIRCLE: button min(w,h)/2 → pill shape. clip_corner KAPALI kalmalı. */
 #define CC_BTN_R           LV_RADIUS_CIRCLE
 #define CC_PANEL_R         22   /* panel corner radius */
 
 /* Edit button (Apple Watch alt kısım) */
-#ifdef BOARD_VARIANT_LCD128
-#define CC_EDIT_W         100
-#define CC_EDIT_H          32   /* Session 34: 34 → 32 */
-#define CC_EDIT_GAP         6   /* Session 34: parlaklık pill'i için daraltıldı */
-#elif defined(DISPLAY_VARIANT_18INCH)
-#define CC_EDIT_W         180
-#define CC_EDIT_H          48
-#define CC_EDIT_GAP        20
-#else
 #define CC_EDIT_W         200
 #define CC_EDIT_H          54
 #define CC_EDIT_GAP        20   /* Session 34: 48 → 20 (pill için) */
-#endif
 
 /* Remove button (red minus in top-left of each tile in edit mode) */
-#ifdef BOARD_VARIANT_LCD128
-#define CC_MINUS_SIZE      20
-#define CC_MINUS_OFFSET     3
-#elif defined(DISPLAY_VARIANT_18INCH)
-#define CC_MINUS_SIZE      27
-#define CC_MINUS_OFFSET     5
-#else
 #define CC_MINUS_SIZE      30
 #define CC_MINUS_OFFSET     5   /* inset from tile top-left */
-#endif
 
 /* Grid math check:
  *   60 + 3*85 + 2*15 + 48 + 44 + 55
@@ -143,8 +112,8 @@
  * Watchface CC (watchface_app.cpp) ile aynı görsel etki idi ama farklı
  * sürelerde çalışıyordu — kullanıcı CC'nin nereden açıldığına göre farklı
  * hız hissediyordu. Tek standart davranış. */
-#define CC_ANIM_OPEN_MS   100   /* slide-down */
-#define CC_ANIM_CLOSE_MS  100   /* slide-up */
+#define CC_ANIM_OPEN_MS   100   /* 2026-12-07: kullanılmıyor — giriş / çıkış yay eğrisiyle (perde_yay.h), süre yoldan */
+#define CC_ANIM_CLOSE_MS  100
 #define CC_BACKDROP_OPA   120   /* ~47% black */
 
 /* ─── Button definitions ──────────────────────────────────────────────────── */
@@ -153,8 +122,8 @@ typedef enum {
     CC_WIFI = 0,    /* row 0 col 0 */
     CC_BT,          /* row 0 col 1 */
     CC_AIRPLANE,    /* row 1 col 0 */
-    CC_FLASH,       /* row 1 col 1 */
-    CC_SOUND,       /* row 2 col 0 */
+    CC_DND,         /* row 1 col 1 — 2026-12-07: Do Not Disturb (eski işlevsiz fener) */
+    CC_SILENT,      /* row 2 col 0 — 2026-12-07: Silent Mode (eski işlevsiz ses) */
     CC_BATTERY,     /* row 2 col 1 (text %) */
     CC_COUNT
 } cc_id_t;
@@ -167,21 +136,16 @@ typedef enum {
  * swipe nav'ı kilitlenir (Ayarlar'daki brightness bar'da da aynı koruma var). */
 #define CC_BR_MIN   10     /* 0 = ekran kapalı görünür; kasten yasak */
 #define CC_BR_MAX  255
-#ifdef BOARD_VARIANT_LCD128
-#define CC_BR_H      26
-#define CC_BR_GAP     8   /* ızgara ile pill arası */
-#else
 #define CC_BR_H      56
 #define CC_BR_GAP    14
-#endif
 #define CC_BR_W     (2 * CC_BTN_W + CC_GAP_X)   /* ızgarayla aynı genişlik */
 
 static const char* const CC_SYMBOLS[CC_COUNT] = {
     LV_SYMBOL_WIFI,
     LV_SYMBOL_BLUETOOTH,
-    LV_SYMBOL_GPS,        /* airplane mode — closest available symbol */
-    LV_SYMBOL_EYE_OPEN,   /* flashlight */
-    LV_SYMBOL_VOLUME_MAX, /* sound (toggles to MUTE when off) */
+    LV_SYMBOL_GPS,        /* 2026-12-07: Location aç/kapat (eskiden işlevsiz "uçak modu") */
+    NULL,                 /* DND: ay görseli (app_icon_moon) */
+    NULL,                 /* Silent: çan görseli (ni_bell) + açıkken eğik çizgi */
     "",                   /* battery: text percentage, set dynamically */
 };
 
@@ -191,7 +155,9 @@ static lv_obj_t* s_backdrop         = NULL;
 static lv_obj_t* s_panel            = NULL;
 static lv_obj_t* s_btns  [CC_COUNT] = {};
 static lv_obj_t* s_icons [CC_COUNT] = {};
-static lv_obj_t* s_minus [CC_COUNT] = {};   /* red "−" button on each tile (edit mode) */
+static lv_obj_t* s_minus [CC_COUNT] = {};
+static lv_obj_t* s_slash            = NULL;   /* Silent açıkken çanın üstündeki eğik çizgi (bell.slash) */
+static lv_point_precise_t s_slash_pts[2] = {{4, 4}, {60, 60}};   /* red "−" button on each tile (edit mode) */
 static bool      s_active[CC_COUNT] = {};
 static bool      s_hidden[CC_COUNT] = {};   /* tile removed via edit mode */
 static lv_obj_t* s_edit_btn         = NULL;
@@ -204,6 +170,7 @@ static lv_timer_t* s_br_unlock_timer = NULL;  /* gecikmeli swipe kilidi bırakma
 static lv_obj_t* s_edit_lbl         = NULL;
 static bool      s_edit_mode        = false;
 static bool      s_open             = false;
+static lv_timer_t* s_live_tmr       = NULL;   /* 2026-12-07: açıkken canlı durum */
 static bool      s_close_drag_active = false;
 static int16_t   s_close_drag_y0 = -1;
 static bool      s_close_drag_moved = false;
@@ -234,9 +201,21 @@ static void cc_bright_visual(uint8_t level)
 }
 
 /* Panel açılırken / Ayarlar'dan değişmişse pill'i güncel seviyeye çek. */
+static lv_obj_t* s_br_night = NULL;   /* 2026-12-07: gece sınırı göstergesi */
 static void cc_bright_sync(void)
 {
-    cc_bright_visual(power_service_get_brightness());
+    /* 2026-12-07 (kullanıcı: "ekran kısınca kontrol merkezi güncellensin"): ekrandaki gerçek seviye (gece sınırı dahil) */
+    cc_bright_visual(power_service_get_effective_brightness());
+    if (s_br_night) {
+        if (power_service_night_limit_active()) lv_obj_remove_flag(s_br_night, LV_OBJ_FLAG_HIDDEN);
+        else lv_obj_add_flag(s_br_night, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+/* gece sınırı devredeyse sürükleme gece seviyesini, değilse normal seviyeyi değiştirir */
+static void cc_bright_set(uint8_t v)
+{
+    if (power_service_night_limit_active()) power_service_set_night_brightness(v);
+    else power_service_set_brightness(v);
 }
 
 /* Dokunuş x'inden seviye üret. */
@@ -268,7 +247,7 @@ static void cc_bright_apply_x(int32_t x_abs)
     const int64_t now_us = esp_timer_get_time();
     if (now_us - last_us >= 50000) {
         last_us = now_us;
-        power_service_set_brightness((uint8_t)val);
+        cc_bright_set((uint8_t)val);
     }
 }
 
@@ -307,7 +286,7 @@ static void cc_bright_event_cb(lv_event_t* e)
             /* Kesin commit — throttle penceresi içinde bırakılmış olabilir. */
             const int32_t val = cc_bright_level_from_x(p.x);
             cc_bright_visual((uint8_t)val);
-            power_service_set_brightness((uint8_t)val);
+            cc_bright_set((uint8_t)val);
         }
         s_br_dragging = false;
         g_swipe_dir = 0;
@@ -377,18 +356,23 @@ static void refresh_btn(cc_id_t id)
     }
 
     bool       on       = s_active[id];
-    lv_color_t bg_col   = on ? lv_color_make(0x00, 0x7A, 0xFF)   /* iOS blue */
-                             : lv_color_make(0x2C, 0x2C, 0x3C);  /* dark slate */
+    /* Apple renkleri: Silent açık = kırmızı, DND açık = mor (indigo), diğerleri mavi */
+    lv_color_t on_col   = id == CC_SILENT ? lv_color_make(0xFF, 0x3B, 0x30)
+                        : id == CC_DND    ? lv_color_make(0x5E, 0x5C, 0xE6)
+                                          : lv_color_make(0x00, 0x7A, 0xFF);   /* iOS blue */
+    lv_color_t bg_col   = on ? on_col : lv_color_make(0x2C, 0x2C, 0x3C);  /* dark slate */
     lv_color_t icon_col = on ? lv_color_white()
                              : lv_color_make(0xCC, 0xCC, 0xD0);
 
-    /* Sound: swap VOLUME_MAX / MUTE symbols */
-    if (id == CC_SOUND) {
-        lv_label_set_text(s_icons[id], on ? LV_SYMBOL_VOLUME_MAX : LV_SYMBOL_MUTE);
+    if (id == CC_SILENT && s_slash) {   /* bell ↔ bell.slash */
+        if (on) lv_obj_remove_flag(s_slash, LV_OBJ_FLAG_HIDDEN);
+        else    lv_obj_add_flag(s_slash, LV_OBJ_FLAG_HIDDEN);
     }
 
     lv_obj_set_style_bg_color  (s_btns[id],  bg_col,   0);
     lv_obj_set_style_text_color(s_icons[id], icon_col, 0);
+    lv_obj_set_style_image_recolor(s_icons[id], icon_col, 0);   /* görsel simgeler (DND, Silent) */
+    lv_obj_set_style_image_recolor_opa(s_icons[id], LV_OPA_COVER, 0);
     lv_obj_invalidate(s_btns[id]);
 }
 
@@ -418,12 +402,28 @@ static void btn_click_cb(lv_event_t* e)
         refresh_btn(id);
         return;
     }
+    /* 2026-12-07: Bluetooth gerçek bağlantıyı gösterir (kapatmak bildirimleri keser; şimdilik yalnız gösterge) */
+    /* 2026-12-10: Bluetooth aç/kapat (kalıcı tercih; kapalıyken telefon bağlantısı kesilir, bildirim gelmez) */
+    if (id == CC_BT) { ble_service_set_user_enabled(!ble_service_user_enabled()); s_active[id] = ble_service_user_enabled(); refresh_btn(id); return; }
+    /* 2026-12-07: konum aç/kapat (Location uygulamasıyla aynı ayar) */
+    if (id == CC_AIRPLANE) {
+        loc_status_t ls; location_get_status(&ls);
+        location_set_enabled(!ls.enabled);
+        location_get_status(&ls); s_active[id] = ls.enabled; refresh_btn(id);
+        return;
+    }
+    /* 2026-12-07: Silent Mode / Do Not Disturb — notif_prefs (NVS'de kalıcı) */
+    if (id == CC_SILENT) { notif_prefs_set_silent(!notif_prefs_silent()); s_active[id] = notif_prefs_silent(); refresh_btn(id); return; }
+    if (id == CC_DND)    { notif_prefs_toggle_dnd(); s_active[id] = notif_prefs_dnd_active(); refresh_btn(id); return; }
 
     s_active[id] = !s_active[id];
     refresh_btn(id);
 
-    if (id == CC_WIFI && !s_active[CC_WIFI]) {
-        wifi_service_disconnect();
+    /* 2026-12-09 kullanıcı: Kontrol Merkezi'ndeki Wi-Fi seçimi de kalıcı (Ayarlar'daki tercihle aynı NVS anahtarı) */
+    if (id == CC_WIFI) {
+        wifi_service_set_user_preference(s_active[CC_WIFI]);
+        if (!s_active[CC_WIFI]) wifi_service_disconnect();
+        else xTaskCreatePinnedToCore([](void*) { (void)wifi_service_connect(8000); vTaskDelete(NULL); }, "cc_wifi", 4096, NULL, 3, NULL, 0);
     }
 }
 
@@ -469,7 +469,7 @@ static void panel_gesture_cb(lv_event_t* /*e*/)
 {
     lv_indev_t* indev = lv_indev_get_act();
     if (!indev) return;
-    if (lv_indev_get_gesture_dir(indev) == LV_DIR_TOP) {
+    if (lv_indev_get_gesture_dir(indev) == LV_DIR_BOTTOM) {   /* 2026-12-07: aşağı = kapat (alttan girdi) */
         control_center_close();
     }
 }
@@ -507,7 +507,7 @@ static void panel_drag_close_cb(lv_event_t* e)
         if (dy <= -8 || dy >= 8) {
             s_close_drag_moved = true;
         }
-        if (dy <= -8) {
+        if (dy >= 8) {   /* 2026-12-07: aşağı sürükleme kapatır (panel alttan girer) */
             s_ignore_click_until_us = esp_timer_get_time() + 220000;
             s_close_drag_active = false;
             s_close_drag_y0 = -1;
@@ -519,24 +519,44 @@ static void panel_drag_close_cb(lv_event_t* e)
 
 /* ─── Animation ───────────────────────────────────────────────────────────── */
 
+EXT_RAM_BSS_ATTR static perde_yay_t s_yay;   /* 2026-12-07: etkin yay animasyonunun parametreleri (PSRAM) */
+static bool        s_drag = false;  /* aşağı kapatma sürüklemesi sürüyor */
+
+/* Tam ekran panel: yayın aşması açık uçta kırpılır (altta kadran şeridi görünmesin) */
 static void anim_y_exec(void* obj, int32_t y)
 {
-    lv_obj_set_y((lv_obj_t*)obj, y);
+    lv_obj_set_y((lv_obj_t*)obj, y < CC_PANEL_Y_OPEN ? CC_PANEL_Y_OPEN : y);
+}
+
+static void komp_baslat(void)
+{
+    kompozitor_perde_t p = {};
+    p.obj      = s_panel;
+    p.izinli   = s_backdrop;
+    p.yaricap  = CC_PANEL_R;
+    p.y_acik   = (int16_t)CC_PANEL_Y_OPEN;
+    p.y_kapali = (int16_t)CC_PANEL_Y_CLOSE;
+    p.karartma = CC_BACKDROP_OPA;
+    (void)kompozitor_perde_baslat(&p);
 }
 
 static void on_open_done(lv_anim_t* a)
 {
     (void)a;
-    /* Slide-down finished — tiles must be tappable again */
+    kompozitor_perde_bitir(s_panel);
+    /* Slide-up finished — tiles must be tappable again */
     set_buttons_clickable(true);
 }
 
 static void on_close_done(lv_anim_t* a)
 {
     (void)a;
+    kompozitor_perde_bitir(s_panel);   /* gizlemeden önce LVGL çizimine dön */
+    s_drag = false;
     /* Hide both layers; s_open already set false at anim start */
     if (s_backdrop) lv_obj_add_flag(s_backdrop, LV_OBJ_FLAG_HIDDEN);
     if (s_panel)    lv_obj_add_flag(s_panel,    LV_OBJ_FLAG_HIDDEN);
+    if (s_live_tmr) { lv_timer_delete(s_live_tmr); s_live_tmr = NULL; }
     set_buttons_clickable(true);
 
     /* Leave edit mode so the next open starts in normal (clean) state */
@@ -549,6 +569,7 @@ static void on_close_done(lv_anim_t* a)
     }
 
     s_open = false;
+    ESP_LOGI("CC", "ControlCenter: kapandi");   /* 2026-12-07: dokunma testi kapanışı bu satırdan doğrular */
 }
 
 /* ─── Public API ──────────────────────────────────────────────────────────── */
@@ -580,7 +601,7 @@ void control_center_init(void)
     s_panel = lv_obj_create(top);
     lv_obj_remove_style_all(s_panel);
     lv_obj_set_size(s_panel, CC_PANEL_W, CC_PANEL_TOTAL_H);
-    lv_obj_set_pos (s_panel, 0, CC_PANEL_Y_CLOSE);      /* starts fully above */
+    lv_obj_set_pos (s_panel, 0, CC_PANEL_Y_CLOSE);      /* starts fully below (2026-12-07: alttan girer) */
     lv_obj_set_style_bg_color    (s_panel, lv_color_make(0x18, 0x18, 0x22), 0);
     lv_obj_set_style_bg_opa      (s_panel, LV_OPA_COVER, 0);
     lv_obj_set_style_radius      (s_panel, CC_PANEL_R,   0);
@@ -631,22 +652,31 @@ void control_center_init(void)
         s_btns[i] = btn;
 
         /* Big centered icon / battery %.  No name label underneath (Apple Watch style). */
-        lv_obj_t* icon = lv_label_create(btn);
-        if (i == CC_BATTERY) {
+        lv_obj_t* icon;
+        if (i == CC_DND || i == CC_SILENT) {
+            /* 2026-12-07: Montserrat'ta ay / çan yok → A8 görsel, refresh_btn boyar */
+            icon = lv_image_create(btn);
+            lv_image_set_src(icon, i == CC_DND ? &app_icon_moon : &ni_bell);
+            if (i == CC_SILENT) {
+                s_slash = lv_line_create(btn);   /* bell.slash: çanın üstünde eğik çizgi, yalnız açıkken */
+                lv_line_set_points(s_slash, s_slash_pts, 2);
+                lv_obj_set_style_line_width(s_slash, 6, 0);
+                lv_obj_set_style_line_rounded(s_slash, true, 0);
+                lv_obj_set_style_line_color(s_slash, lv_color_white(), 0);
+                lv_obj_set_size(s_slash, 64, 64);
+                lv_obj_align(s_slash, LV_ALIGN_CENTER, 0, 0);
+                lv_obj_clear_flag(s_slash, LV_OBJ_FLAG_CLICKABLE);
+                lv_obj_add_flag(s_slash, LV_OBJ_FLAG_HIDDEN);
+            }
+        } else if (i == CC_BATTERY) {
+            icon = lv_label_create(btn);
             /* Text percentage — use a numeric-friendly font size */
             lv_label_set_text(icon, "--%");
-#ifdef BOARD_VARIANT_LCD128
-            lv_obj_set_style_text_font(icon, &lv_font_montserrat_20, 0);
-#else
             lv_obj_set_style_text_font(icon, &lv_font_montserrat_40, 0);
-#endif
         } else {
+            icon = lv_label_create(btn);
             lv_label_set_text(icon, CC_SYMBOLS[i]);
-#ifdef BOARD_VARIANT_LCD128
-            lv_obj_set_style_text_font(icon, &lv_font_montserrat_24, 0);
-#else
             lv_obj_set_style_text_font(icon, &lv_font_montserrat_48, 0);
-#endif
         }
         lv_obj_align(icon, LV_ALIGN_CENTER, 0, 0);
         lv_obj_clear_flag(icon, LV_OBJ_FLAG_CLICKABLE);
@@ -674,20 +704,19 @@ void control_center_init(void)
         lv_obj_t* minus_lbl = lv_label_create(minus);
         lv_label_set_text(minus_lbl, LV_SYMBOL_MINUS);
         lv_obj_set_style_text_color(minus_lbl, lv_color_white(), 0);
-#ifdef BOARD_VARIANT_LCD128
-        lv_obj_set_style_text_font (minus_lbl, &lv_font_montserrat_14, 0);
-#else
         lv_obj_set_style_text_font (minus_lbl, &lv_font_montserrat_20, 0);
-#endif
         lv_obj_align(minus_lbl, LV_ALIGN_CENTER, 0, 0);
         lv_obj_clear_flag(minus_lbl, LV_OBJ_FLAG_CLICKABLE);
         s_minus[i] = minus;
 
         /* Initial toggle state:
          *   WiFi: from service; Sound: on by default; others: off; Battery: n/a */
-        if (i == CC_WIFI)       s_active[i] = wifi_service_is_connected();
-        else if (i == CC_SOUND) s_active[i] = true;
-        else                    s_active[i] = false;
+        if (i == CC_WIFI)          s_active[i] = wifi_service_get_user_preference();   /* 2026-12-10: tercih (Ayarlar ile aynı) */
+        else if (i == CC_BT)       s_active[i] = ble_service_user_enabled();   /* 2026-12-10: tercih */
+        else if (i == CC_AIRPLANE) { loc_status_t ls; location_get_status(&ls); s_active[i] = ls.enabled; }
+        else if (i == CC_SILENT)   s_active[i] = notif_prefs_silent();
+        else if (i == CC_DND)      s_active[i] = notif_prefs_dnd_active();
+        else                       s_active[i] = false;
         refresh_btn((cc_id_t)i);
     }
 
@@ -725,16 +754,18 @@ void control_center_init(void)
          * HER seviyede beyaz dolgunun üstünde kalır → koyu renge boyanır.
          * (Sağ uca konulursa yüksek seviyelerde beyaz üstünde beyaz kaybolur.) */
         lv_obj_t* sun = lv_image_create(s_br_bar);
-#ifdef BOARD_VARIANT_LCD128
-        lv_image_set_src(sun, &sun_icon_16);
-        lv_obj_align(sun, LV_ALIGN_LEFT_MID, 8, 0);
-#else
         lv_image_set_src(sun, &sun_icon_24);
         lv_obj_align(sun, LV_ALIGN_LEFT_MID, 16, 0);
-#endif
         lv_obj_set_style_image_recolor    (sun, lv_color_make(0x2C, 0x2C, 0x3C), 0);
         lv_obj_set_style_image_recolor_opa(sun, LV_OPA_COVER, 0);
         lv_obj_clear_flag(sun, LV_OBJ_FLAG_CLICKABLE);
+        s_br_night = lv_label_create(s_br_bar);   /* gece sınırı devredeyken sağda "Night" */
+        lv_label_set_text(s_br_night, "Night");
+        lv_obj_set_style_text_font(s_br_night, &lv_font_montserrat_16, 0);
+        lv_obj_set_style_text_color(s_br_night, lv_color_make(0xFF, 0xC8, 0x3C), 0);
+        lv_obj_align(s_br_night, LV_ALIGN_RIGHT_MID, -20, 0);
+        lv_obj_clear_flag(s_br_night, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_add_flag(s_br_night, LV_OBJ_FLAG_HIDDEN);
 
         /* NOT: panel_drag_close_cb BAĞLANMAZ — pill'de sürükleme paneli
          * kapatma hareketi sayılmamalı. */
@@ -774,64 +805,121 @@ void control_center_init(void)
         s_edit_lbl = lv_label_create(s_edit_btn);
         lv_label_set_text(s_edit_lbl, "Edit");
         lv_obj_set_style_text_color(s_edit_lbl, lv_color_white(),        0);
-#ifdef BOARD_VARIANT_LCD128
-        lv_obj_set_style_text_font (s_edit_lbl, &lv_font_montserrat_16,  0);
-#else
         lv_obj_set_style_text_font (s_edit_lbl, &lv_font_montserrat_28,  0);
-#endif
         lv_obj_align(s_edit_lbl, LV_ALIGN_CENTER, 0, 0);
         lv_obj_clear_flag(s_edit_lbl, LV_OBJ_FLAG_CLICKABLE);
+#if defined(CC_NO_EDIT) && CC_NO_EDIT
+        /* 2026-12-05: kontrol merkezinde Düzenle düğmesi gizli (kullanıcı isteği) */
+        lv_obj_add_flag(s_edit_btn, LV_OBJ_FLAG_HIDDEN);
+#endif
     }
+}
+
+/* 2026-12-07: panel açıkken saniyede bir gerçek durum (gece sınırı, bağlantılar, konum, pil). Yalnız açıkken çalışır. */
+static void cc_live_refresh(void)
+{
+    if (!s_br_dragging) cc_bright_sync();
+    s_active[CC_WIFI] = wifi_service_get_user_preference();   /* 2026-12-10: bağlantı değil tercih */
+    s_active[CC_BT] = ble_service_user_enabled();   /* 2026-12-10: tercih */
+    { loc_status_t ls; location_get_status(&ls); s_active[CC_AIRPLANE] = ls.enabled; }
+    s_active[CC_SILENT] = notif_prefs_silent();
+    s_active[CC_DND] = notif_prefs_dnd_active();   /* "During Sleep" gece penceresinde de açık görünür */
+    refresh_btn(CC_WIFI); refresh_btn(CC_BT); refresh_btn(CC_AIRPLANE); refresh_btn(CC_BATTERY);
+    refresh_btn(CC_SILENT); refresh_btn(CC_DND);
+}
+static uint32_t s_live_max_us = 0;   /* 2026-12-07 teşhis */
+uint32_t control_center_take_live_max_us(void) { const uint32_t m = s_live_max_us; s_live_max_us = 0; return m; }
+static void cc_live_cb(lv_timer_t*)
+{
+    if (!s_open) return;
+    const int64_t t0 = esp_timer_get_time();
+    cc_live_refresh();
+    const uint32_t d = (uint32_t)(esp_timer_get_time() - t0);
+    if (d > s_live_max_us) s_live_max_us = d;
 }
 
 void control_center_open(void)
 {
     if (s_open || !s_panel || !s_backdrop) return;
     s_open = true;
+    s_drag = false;
+    ESP_LOGI("CC", "ControlCenter: acildi");   /* 2026-12-06: dokunma testi açılışı bu satırdan doğrular */
 
     /* Session 34: parlaklık Ayarlar'dan da değişmiş olabilir. */
     cc_bright_sync();
 
-    /* Refresh real-time state (WiFi connection + battery %) */
-    s_active[CC_WIFI] = wifi_service_is_connected();
-    refresh_btn(CC_WIFI);
-    refresh_btn(CC_BATTERY);
+    /* Gerçek durum (2026-12-07: Wi-Fi, Bluetooth, konum, pil, parlaklık/gece) + açıkken canlı güncelleme */
+    cc_live_refresh();
+    if (!s_live_tmr) s_live_tmr = lv_timer_create(cc_live_cb, 1000, NULL);
 
-    /* Make visible */
-    lv_obj_clear_flag(s_backdrop, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_clear_flag(s_panel,    LV_OBJ_FLAG_HIDDEN);
-    set_buttons_clickable(false);
-
-    /* Slide panel down: from fully above screen to open position */
+    /* 2026-12-07: panel ekranın altında görünür yapılır, kompozitör arka planı (karartma zemini henüz gizliyken:
+     * panelin aynası) ve paneli bir kez görüntüye alır; sonra zemin açılır (kompozitörde çizilmez, karartmayı
+     * kompozitör yapar; LVGL yolunda zemin eskisi gibi). */
     lv_anim_delete(s_panel, anim_y_exec);
+    if (lv_obj_has_flag(s_panel, LV_OBJ_FLAG_HIDDEN)) lv_obj_set_y(s_panel, CC_PANEL_Y_CLOSE);
+    lv_obj_clear_flag(s_panel, LV_OBJ_FLAG_HIDDEN);
+    set_buttons_clickable(false);
+    komp_baslat();
+    lv_obj_set_style_bg_opa(s_backdrop, CC_BACKDROP_OPA, 0);   /* sürükleyerek kapatmadan kalan saydamlık sıfırlansın */
+    lv_obj_clear_flag(s_backdrop, LV_OBJ_FLAG_HIDDEN);
 
-    lv_anim_t a;
-    lv_anim_init(&a);
-    lv_anim_set_var         (&a, s_panel);
-    lv_anim_set_exec_cb     (&a, anim_y_exec);
-    lv_anim_set_values      (&a, lv_obj_get_y(s_panel), CC_PANEL_Y_OPEN);
-    lv_anim_set_duration    (&a, CC_ANIM_OPEN_MS);
-    lv_anim_set_path_cb     (&a, lv_anim_path_ease_out);
-    lv_anim_set_completed_cb(&a, on_open_done);
-    lv_anim_start(&a);
+    /* watchOS 10+: alttan yukarı yaylı giriş */
+    perde_yay_baslat(&s_yay, s_panel, anim_y_exec, lv_obj_get_y(s_panel), CC_PANEL_Y_OPEN, 0.0f,
+                     PERDE_YAY_TEPKI_S, PERDE_YAY_SONUM, on_open_done);
+}
+
+/* Aynı yoldan (aşağı) yaylı çıkış; v: bırakma hızı px/sn (+ aşağı). */
+static void cc_kapat_yay(float v)
+{
+    lv_anim_delete(s_panel, anim_y_exec);
+    komp_baslat();
+    perde_yay_baslat(&s_yay, s_panel, anim_y_exec, lv_obj_get_y(s_panel), CC_PANEL_Y_CLOSE, v,
+                     PERDE_YAY_TEPKI_S, PERDE_YAY_SONUM, on_close_done);
 }
 
 void control_center_close(void)
 {
     if (!s_open || !s_panel) return;
     /* s_open stays true until on_close_done() — prevents re-entry during anim */
+    s_drag = false;
+    cc_kapat_yay(0.0f);
+}
 
+/* 2026-12-07 (watchOS 10+): perde aşağı sürüklenirken parmağı izler (ui_service), bırakınca karar. */
+void control_center_close_now(void)
+{
+    if (!s_open || !s_panel) return;
     lv_anim_delete(s_panel, anim_y_exec);
+    kompozitor_perde_bitir(s_panel);
+    lv_obj_set_y(s_panel, CC_PANEL_Y_CLOSE);
+    on_close_done(NULL);
+}
 
-    lv_anim_t a;
-    lv_anim_init(&a);
-    lv_anim_set_var         (&a, s_panel);
-    lv_anim_set_exec_cb     (&a, anim_y_exec);
-    lv_anim_set_values      (&a, lv_obj_get_y(s_panel), CC_PANEL_Y_CLOSE);
-    lv_anim_set_duration    (&a, CC_ANIM_CLOSE_MS);
-    lv_anim_set_path_cb     (&a, lv_anim_path_ease_in);
-    lv_anim_set_completed_cb(&a, on_close_done);
-    lv_anim_start(&a);
+void control_center_drag_to(int dy)
+{
+    if (!s_open || !s_panel) return;
+    if (dy < 0) dy = 0;
+    lv_anim_delete(s_panel, anim_y_exec);
+    if (!s_drag) { s_drag = true; komp_baslat(); }   /* sürükleme başı: panel + arka plan bir kez görüntüye */
+    lv_obj_set_y(s_panel, CC_PANEL_Y_OPEN + dy);
+    /* arka plan karartması perdeyle birlikte açılır (LVGL yolu; kompozitörde karartma konumdan hesaplanır) */
+    if (!kompozitor_perde_etkin(s_panel)) {
+        const int32_t span = CC_PANEL_Y_CLOSE - CC_PANEL_Y_OPEN;
+        const int32_t kalan = span - dy < 0 ? 0 : span - dy;
+        if (s_backdrop) lv_obj_set_style_bg_opa(s_backdrop, (lv_opa_t)(CC_BACKDROP_OPA * kalan / span), 0);
+    }
+}
+
+void control_center_drag_end(bool close, int v_px_s)
+{
+    if (!s_open || !s_panel) return;
+    s_drag = false;
+    if (s_backdrop) lv_obj_set_style_bg_opa(s_backdrop, CC_BACKDROP_OPA, 0);
+    if (close) { cc_kapat_yay((float)v_px_s); return; }
+    lv_anim_delete(s_panel, anim_y_exec);   /* geri yaylan */
+    komp_baslat();
+    perde_yay_baslat(&s_yay, s_panel, anim_y_exec, lv_obj_get_y(s_panel), CC_PANEL_Y_OPEN, (float)v_px_s,
+                     PERDE_YAY_TEPKI_S, PERDE_YAY_SONUM, on_open_done);
 }
 
 bool control_center_is_open(void)

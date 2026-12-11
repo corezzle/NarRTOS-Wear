@@ -2,7 +2,6 @@
  * @file mic_service.cpp
  * @brief ES7210 → I2S ham mikrofon yakalama (bkz. header). Kurulum dizisi selftest_ext ile aynı.
  */
-#ifdef TRACKER_FEATURES
 #include "mic_service.h"
 #include "mic_sd.h"
 #include "command_service.h"
@@ -46,6 +45,21 @@ static const char* TAG = "MicSvc";
 
 static int s_variant = 0;
 void mic_service_set_variant(int v) { s_variant = v; }
+
+/* 2026-12-06 güç: ES7210 kullanılmadığında tam uyku. Espressif esp_codec_dev es7210 "stop" dizisi:
+ * MIC1-4 güç (0x47-0x4A) ve MIC12/34 (0x4B/0x4C) kapalı, analog 0x40=0xC0, saatler 0x01=0x7F, güç kesme 0x06=0x07.
+ * Açılışta ve her kayıttan sonra çağrılır; kayıt kurulumu (es7210_setup) zaten 0x00=0xFF sıfırlamasıyla başlar. */
+extern "C" bool mic_service_codec_sleep(void)
+{
+    static const uint8_t seq[][2] = {{0x4B, 0xFF}, {0x4C, 0xFF}, {0x47, 0xFF}, {0x48, 0xFF}, {0x49, 0xFF}, {0x4A, 0xFF},
+                                     {0x40, 0xC0}, {0x01, 0x7F}, {0x06, 0x07}};
+    bool ok = true;
+    for (const auto& r : seq) ok &= (i2c_bus_write_reg(A_ES7210, r[0], r[1]) == ESP_OK);
+    ESP_LOGI(TAG, "ES7210 uyku %s", ok ? "ok" : "YAZILAMADI");
+    return ok;
+}
+/* kayıt fonksiyonu hangi yoldan çıkarsa çıksın kodek uykuya döner */
+struct kodek_uyku_bekcisi { ~kodek_uyku_bekcisi() { (void)mic_service_codec_sleep(); } };
 
 static bool es7210_setup(void)
 {
@@ -107,6 +121,7 @@ static bool es7210_setup(void)
 
 esp_err_t mic_service_capture(int seconds, int fs, int channel, void (*emit)(const char*))
 {
+    kodek_uyku_bekcisi uyku_bekcisi;
     if (!emit) return ESP_ERR_INVALID_ARG;
     if (seconds < 1) seconds = 1;
     if (seconds > 60) seconds = 60;
@@ -233,8 +248,10 @@ typedef struct {
     volatile bool done;
     uint32_t frames;
     int ch, bytes;
+    int ch2;                      /* 2026-11-23: ikinci kanal (-1 = tek kanal). İkili kipte her örnekte ch, sonra ch2 */
     TaskHandle_t waiter;
     uint32_t reader_stack_left;   /* okuyucu görevin bitişte kalan yığını (bayt) */
+    volatile bool* stop;          /* 2026-12-09 sesli not: true olunca okuyucu erken biter (NULL = süre dolana kadar) */
 } raw_ctx_t;
 
 static void raw_reader_task(void* arg)
@@ -247,13 +264,16 @@ static void raw_reader_task(void* arg)
     if (b) {
         for (int i = 0; i < 80; i++) i2s_channel_read(c->rx, b, sz, &got, pdMS_TO_TICKS(200));   /* 200 ms oturma */
         uint32_t left = c->frames;
-        while (left > 0 && i2s_channel_read(c->rx, b, sz, &got, pdMS_TO_TICKS(500)) == ESP_OK) {
+        while (left > 0 && !(c->stop && *c->stop) && i2s_channel_read(c->rx, b, sz, &got, pdMS_TO_TICKS(500)) == ESP_OK) {
             uint32_t n = got / (MIC_NCH * slot);
             if (n > left) n = left;
             for (uint32_t i = 0; i < n; i++) {
-                uint8_t s[3]; int w = c->bytes;
-                if (slot == 2) { memcpy(s, b + (i * MIC_NCH + c->ch) * 2, 2); }
-                else           { memcpy(s, b + (i * MIC_NCH + c->ch) * 4 + 1, 3); }   /* 32 bitin üst 24'ü */
+                uint8_t s[6]; const int nk = c->ch2 >= 0 ? 2 : 1, w = c->bytes * nk;
+                for (int k = 0; k < nk; k++) {
+                    const int kc = k ? c->ch2 : c->ch;
+                    if (slot == 2) memcpy(s + k * 2, b + (i * MIC_NCH + kc) * 2, 2);
+                    else           memcpy(s + k * 3, b + (i * MIC_NCH + kc) * 4 + 1, 3);   /* 32 bitin üst 24'ü */
+                }
                 if (c->head - c->tail + w > RAW_RING) { c->over = c->over + 1; continue; }
                 for (int k = 0; k < w; k++) c->ring[(c->head + k) % RAW_RING] = s[k];
                 c->head = c->head + w;
@@ -429,11 +449,11 @@ static void bpm_report(bpm_t* a, void (*emit)(const char*), const char* sdname, 
 }
 
 /* I2S TDM RX kanalını açar ve etkinleştirir; hata durumunda *rx = NULL. */
-static esp_err_t raw_i2s_open(int bytes, i2s_chan_handle_t* rx)
+static esp_err_t raw_i2s_open1(int bytes, i2s_chan_handle_t* rx, int desc, int frames)
 {
     *rx = NULL;
     i2s_chan_config_t cc = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
-    cc.auto_clear = true; cc.dma_desc_num = 6; cc.dma_frame_num = RAW_FRAMES;   /* 6×1920 B dahili DMA (8'di; dahili RAM dar) */
+    cc.auto_clear = true; cc.dma_desc_num = desc; cc.dma_frame_num = frames;   /* varsayılan 6×1920 B dahili DMA (8'di; dahili RAM dar) */
     esp_err_t e = i2s_new_channel(&cc, NULL, rx);
     if (e != ESP_OK) { *rx = NULL; return e; }
     i2s_tdm_config_t tc = {};
@@ -452,6 +472,21 @@ static esp_err_t raw_i2s_open(int bytes, i2s_chan_handle_t* rx)
     return e;
 }
 
+/* 2026-11-23: arayüz (LVGL) açıldıktan sonra DMA belleği ~6,8 KB'a iniyor, 6×1920 B açılamıyor (ESP_ERR_NO_MEM).
+ * Küçülterek dene: 6×120 → 6×60 → 4×60 kare. Akış biçimi değişmez; yalnız DMA kesmesi sıklaşır. */
+static int s_raw_dma = 0;   /* son açılışta kullanılan DMA (bayt), durum satırı için */
+static esp_err_t raw_i2s_open(int bytes, i2s_chan_handle_t* rx)
+{
+    static const int cfg[][2] = { {6, RAW_FRAMES}, {6, RAW_FRAMES / 2}, {4, RAW_FRAMES / 2} };
+    esp_err_t e = ESP_FAIL;
+    for (int k = 0; k < 3; k++) {
+        e = raw_i2s_open1(bytes, rx, cfg[k][0], cfg[k][1]);
+        if (e == ESP_OK) { s_raw_dma = cfg[k][0] * cfg[k][1] * MIC_NCH * (bytes == 2 ? 2 : 4); return e; }
+        if (e != ESP_ERR_NO_MEM) return e;
+    }
+    return e;
+}
+
 /* Ortak yakalama döngüsü (2026-11-09): okuyucu görev PSRAM halkasına yazar; bu döngü halkayı boşaltıp
  * (a) USB'ye çerçeve basar (to_usb) ve/veya (b) SD karttaki WAV dosyasına yazar (to_sd).
  * SD: kart bağlanamazsa to_usb varsa USB-only sürer (uyarı satırı), yoksa hata döner.
@@ -460,10 +495,20 @@ static esp_err_t raw_i2s_open(int bytes, i2s_chan_handle_t* rx)
 
 static esp_err_t raw_run(int seconds, int channel, int bits, int variant, void (*emit)(const char*), bool to_usb, bool to_sd, bpm_t* bpm)
 {
+    kodek_uyku_bekcisi uyku_bekcisi;
     if (!emit) return ESP_ERR_INVALID_ARG;
     if (seconds < 1) seconds = 1;
     if (seconds > 300) seconds = 300;
-    if (channel < 1 || channel > MIC_NCH) channel = 3;
+    /* 2026-11-23: iki haneli kanal (ör. 13) = iki mikrofon aynı anda, aynı ayarla (karşılaştırma, ileride aktif gürültü
+     * engelleme referansı). Akışta her örnek çifti [ilk kanal, ikinci kanal]; SD kopyası tek kanallı WAV başlığı yazdığı için kapanır. */
+    int ch2 = -1;
+    if (channel >= 11 && channel <= 44 && channel / 10 != channel % 10 && channel % 10 >= 1 && channel % 10 <= MIC_NCH) {
+        ch2 = channel % 10 - 1; channel /= 10;
+        if (bpm) return ESP_ERR_INVALID_ARG;
+        to_sd = false;
+        if (!to_usb) return ESP_ERR_INVALID_ARG;
+    }
+    if (channel < 1 || channel > MIC_NCH) { channel = 3; ch2 = -1; }
     const int bytes = bits == 24 ? 3 : 2;
     char l[160];
 
@@ -493,7 +538,7 @@ static esp_err_t raw_run(int seconds, int channel, int bits, int variant, void (
     }
 
     raw_ctx_t c = {};
-    c.ch = channel - 1; c.bytes = bytes; c.frames = (uint32_t)seconds * RAW_FS; c.waiter = xTaskGetCurrentTaskHandle();
+    c.ch = channel - 1; c.ch2 = ch2; c.bytes = bytes; c.frames = (uint32_t)seconds * RAW_FS; c.waiter = xTaskGetCurrentTaskHandle();
     c.ring = (uint8_t*)heap_caps_malloc(RAW_RING, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     uint8_t* pkt = (uint8_t*)heap_caps_malloc(16 + RAW_PAYLOAD, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     /* SD tamponu DAHİLİ + DMA bellek: SDMMC sürücüsü PSRAM'den DMA yapamıyor (ilk kartta fwrite anında hata verdi).
@@ -536,7 +581,8 @@ static esp_err_t raw_run(int seconds, int channel, int bits, int variant, void (
     s_variant = variant;   /* 0 = normal, 3 = HPF kapalı (kalp) */
     bool cfg = es7210_setup();
     if (bytes == 3) cfg &= (i2c_bus_write_reg(A_ES7210, 0x11, 0x80) == ESP_OK);   /* kelime 32 bit */
-    snprintf(l, sizeof l, "[mic] raw %d sn, %d Hz, %d bit, kanal %d, varyant %d, ES7210 %s, SD %s%s%s", seconds, RAW_FS, bytes * 8, channel, variant,
+    char kstr[8]; if (ch2 >= 0) snprintf(kstr, sizeof kstr, "%d+%d", channel, ch2 + 1); else snprintf(kstr, sizeof kstr, "%d", channel);
+    snprintf(l, sizeof l, "[mic] raw %d sn, %d Hz, %d bit, kanal %s, varyant %d, DMA %d B, ES7210 %s, SD %s%s%s", seconds, RAW_FS, bytes * 8, kstr, variant, s_raw_dma,
              cfg ? "ok" : "AYAR HATASI", sd_ok ? "KAYIT/" : "", sd_ok ? wname : (to_sd ? "yok" : "kapali"), to_usb ? "" : " (USB akisi yok)");
     emit(l);
     if (to_usb) esp_log_level_set("*", ESP_LOG_NONE);   /* çerçevelerin arasına log girmesin */
@@ -638,6 +684,67 @@ static esp_err_t raw_run(int seconds, int channel, int bits, int variant, void (
     return ESP_OK;
 }
 
+/* ── 2026-12-09 sesli not akışı ──────────────────────────────────────────────────────────────
+ * 48 kHz 16 bit tek kanal yakalanır, decim=3 ise 3'lü ortalamayla 16 kHz'e indirilir (decim=1: 48 kHz), kazanç
+ * uygulanıp sink'e 160 örneklik parçalar halinde verilir. *stop true olunca ya da max_s dolunca biter. Kodek her çıkışta uykuya döner. */
+esp_err_t mic_service_stream(int channel, int gain, int decim, int max_s, volatile bool* stop,
+                             bool (*sink)(const int16_t* pcm, int n, void* ctx), void* ctx)
+{
+    if (decim != 1 && decim != 3) decim = 3;
+    kodek_uyku_bekcisi uyku_bekcisi;
+    if (!sink || !stop) return ESP_ERR_INVALID_ARG;
+    if (channel < 1 || channel > MIC_NCH) channel = 3;
+    if (max_s < 1) max_s = 1;
+    if (max_s > 3600) max_s = 3600;
+    if (gain < 1) gain = 1;
+    if (gain > 64) gain = 64;
+    raw_ctx_t c = {};
+    c.ch = channel - 1; c.ch2 = -1; c.bytes = 2; c.frames = (uint32_t)max_s * RAW_FS; c.waiter = xTaskGetCurrentTaskHandle(); c.stop = stop;
+    c.ring = (uint8_t*)heap_caps_malloc(RAW_RING, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!c.ring) return ESP_ERR_NO_MEM;
+    esp_err_t e = raw_i2s_open(2, &c.rx);
+    if (e != ESP_OK) { free(c.ring); return e; }
+    s_variant = 0;
+    bool cfg = es7210_setup();
+    ESP_LOGI(TAG, "sesli not: kanal %d kazanc %d, ES7210 %s, DMA %d B", channel, gain, cfg ? "ok" : "AYAR HATASI", s_raw_dma);
+    const uint32_t rstack = 8192;
+    StackType_t*  rbuf = (StackType_t*)heap_caps_malloc(rstack, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    StaticTask_t* rtcb = (StaticTask_t*)heap_caps_malloc(sizeof(StaticTask_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    TaskHandle_t  rtask = (rbuf && rtcb) ? xTaskCreateStaticPinnedToCore(raw_reader_task, "mic_not", rstack / sizeof(StackType_t), &c, 12, rbuf, rtcb, 1) : NULL;
+    if (!rtask) {
+        free(rbuf); free(rtcb);
+        i2s_channel_disable(c.rx); i2s_del_channel(c.rx); free(c.ring);
+        return ESP_ERR_NO_MEM;
+    }
+    int16_t out[160]; int no = 0; int32_t acc = 0; int na = 0; bool sink_ok = true;
+    while (!(c.done && c.head == c.tail)) {
+        uint32_t have = c.head - c.tail;
+        if (have < 2) { if (c.done) break; vTaskDelay(1); continue; }
+        have &= ~1u;
+        for (uint32_t i = 0; i < have; i += 2) {
+            const uint32_t k = c.tail + i;
+            const int16_t v = (int16_t)(c.ring[k % RAW_RING] | (c.ring[(k + 1) % RAW_RING] << 8));
+            acc += v;
+            if (++na == decim) {
+                int32_t s = acc / decim * gain;
+                if (s > 32767) s = 32767; else if (s < -32768) s = -32768;
+                out[no++] = (int16_t)s; acc = 0; na = 0;
+                if (no == 160) { if (sink_ok && !sink(out, no, ctx)) { sink_ok = false; *stop = true; } no = 0; }
+            }
+        }
+        c.tail = c.tail + have;
+    }
+    if (no && sink_ok) sink(out, no, ctx);
+    if (!c.done) ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(3000));
+    vTaskDelay(pdMS_TO_TICKS(20));
+    vTaskDelete(rtask); free(rbuf); free(rtcb);
+    i2s_channel_disable(c.rx);
+    i2s_del_channel(c.rx);
+    ESP_LOGI(TAG, "sesli not bitti: tasma %lu, okuyucu yigin %lu B", (unsigned long)c.over, (unsigned long)c.reader_stack_left);
+    free(c.ring);
+    return ESP_OK;
+}
+
 /* USB akışı + (kart takılıysa) SD kopyası. Kart yoksa eskisi gibi yalnız USB. */
 esp_err_t mic_service_raw(int seconds, int channel, int bits, int variant, void (*emit)(const char*))
 {
@@ -721,7 +828,8 @@ static esp_err_t open_rx(i2s_role_t role, i2s_chan_handle_t* out)
 /* Volt testi: ADC'li pedlerde (GPIO1-20) pedin GERÇEK gerilimini oku. RTC IO üzerinden sürülür
  * (ADC pad'i analog moda aldığı için dijital GPIO çıkışı pede ulaşmaz).
  *   pu : yalnız dahili pull-up ile → serbest hat ≈3300 mV, kelepçe ≈600-2000 mV, sert kısa ≈0
- *   d3 : en güçlü sürücüyle HIGH → serbest ≈3300, beslemesiz çip ESD diyotu ≈600-2000, kısa ≈0
+ *   d0 : EN ZAYIF sürücüyle (~5 mA) HIGH → serbest ≈3300, beslemesiz çip ESD diyotu ≈600-2000, kısa ≈0
+ *        (2026-11-14: 40 mA → 5 mA; 40 mA I2C kölelerinde ESD/latch-up riski, bkz. kör yazma kuralı)
  * Dönüş: false = bu pin ADC'li değil / ADC açılamadı. */
 static bool pad_volt(int pin, int* pu_mv, int* d3_mv)
 {
@@ -753,7 +861,7 @@ static bool pad_volt(int pin, int* pu_mv, int* d3_mv)
     rtc_gpio_pulldown_dis(g); rtc_gpio_pullup_en(g); ets_delay_us(300);
     *pu_mv = read_mv();
     rtc_gpio_pullup_dis(g);
-    rtc_gpio_set_drive_capability(g, GPIO_DRIVE_CAP_3);
+    rtc_gpio_set_drive_capability(g, GPIO_DRIVE_CAP_0);
     rtc_gpio_set_direction(g, RTC_GPIO_MODE_INPUT_OUTPUT);
     rtc_gpio_set_level(g, 1); ets_delay_us(300);
     *d3_mv = read_mv();
@@ -842,7 +950,9 @@ static void pad_test(const int* pins, int n, void (*emit)(const char*))
             gpio_set_pull_mode(g, GPIO_FLOATING);
             gpio_set_direction(g, GPIO_MODE_INPUT_OUTPUT);
             gpio_set_drive_capability(g, GPIO_DRIVE_CAP_0); gpio_set_level(g, 1); ets_delay_us(50); int d0 = gpio_get_level(g);
-            gpio_set_drive_capability(g, GPIO_DRIVE_CAP_3); gpio_set_level(g, 1); ets_delay_us(50); int d3 = gpio_get_level(g);
+            /* 2026-11-14: I2C pedlerinde 40 mA yok (köle ESD/latch-up); yerine ~10 mA */
+            bool i2c_ped = (pins[i] == PIN_I2C_SDA || pins[i] == PIN_I2C_SCL);
+            gpio_set_drive_capability(g, i2c_ped ? GPIO_DRIVE_CAP_1 : GPIO_DRIVE_CAP_3); gpio_set_level(g, 1); ets_delay_us(50); int d3 = gpio_get_level(g);
             gpio_set_level(g, 0);
             gpio_reset_pin(g);
             const char* v = (pu == 1 && d3 == 1) ? "ok" : (pu == 1 && d3 == 0) ? "PED CIKISI OLU?" :
@@ -852,7 +962,7 @@ static void pad_test(const int* pins, int n, void (*emit)(const char*))
         emit(l);
 
         /* Volt testi (yalnız ADC'li pedler GPIO1-20): pull-up ile ve 40 mA HIGH sürerken ped mV. */
-        pos = snprintf(l, sizeof l, "[mic] volt testi (pu mV / d3 mV):");
+        pos = snprintf(l, sizeof l, "[mic] volt testi (pu mV / d0 5mA mV):");
         bool any = false;
         for (int i = 0; i < n; i++) {
             int pu_mv = -1, d3_mv = -1;
@@ -866,6 +976,7 @@ static void pad_test(const int* pins, int n, void (*emit)(const char*))
 
 esp_err_t mic_service_pad_test(const int* pins, int n, void (*emit)(const char*))
 {
+    kodek_uyku_bekcisi uyku_bekcisi;
     char l[160];
     bool i2c = false;
     for (int i = 0; i < n; i++) {
@@ -893,8 +1004,45 @@ esp_err_t mic_service_pad_test(const int* pins, int n, void (*emit)(const char*)
     return ESP_OK;
 }
 
+/* 2026-12-10 teshis (25:74): I2C hattinin SiP'den kart uzerindeki yongalara ulasip ulasmadigini olcmek icin
+ * tek pedi belirli sure sabit seviyede tutar (en dusuk surus gucu, 5 mA). SDA/SCL ise hat kilitlenir, sonra
+ * I2C'ye geri baglanir. Kullanici bu sirada yonga bacaginda gerilimi olcer: 0 V = hat bagli. */
+esp_err_t mic_service_pad_hold(int p, int level, int secs, void (*emit)(const char*))
+{
+    char l[160];
+    bool bad = (p < 0 || p > 48 || p == 19 || p == 20 || (p >= 26 && p <= 37) ||
+                p == 43 || p == 44 || p == 0 || p == 3 || p == 46);
+    if (bad) { snprintf(l, sizeof l, "[pad] GPIO%d tutulmaz (USB/flash/GSM UART/strap)", p); emit(l); return ESP_ERR_INVALID_ARG; }
+    if (secs < 1) secs = 1;
+    if (secs > 60) secs = 60;
+    bool i2c = (p == PIN_I2C_SDA || p == PIN_I2C_SCL);
+    if (i2c) i2c_bus_lock();
+    gpio_reset_pin((gpio_num_t)p);
+    gpio_set_drive_capability((gpio_num_t)p, GPIO_DRIVE_CAP_0);
+    gpio_set_level((gpio_num_t)p, level ? 1 : 0);
+    gpio_set_direction((gpio_num_t)p, GPIO_MODE_INPUT_OUTPUT);
+    snprintf(l, sizeof l, "[pad] GPIO%d %d sn boyunca %s tutuluyor (okunan %d)", p, secs, level ? "YUKSEK" : "DUSUK",
+             gpio_get_level((gpio_num_t)p));
+    emit(l);
+    vTaskDelay(pdMS_TO_TICKS(secs * 1000));
+    snprintf(l, sizeof l, "[pad] GPIO%d birakiliyor (son okunan %d)", p, gpio_get_level((gpio_num_t)p));
+    emit(l);
+    gpio_reset_pin((gpio_num_t)p);
+    if (i2c) {
+        esp_err_t e = i2c_bus_reattach_pins();
+        i2c_bus_unlock();
+        uint8_t id = 0;
+        esp_err_t r = i2c_bus_read_reg(0x34, 0x03, &id, 1);
+        snprintf(l, sizeof l, "[pad] I2C geri baglandi: %s, PMIC okuma %s (id 0x%02X)",
+                 esp_err_to_name(e), r == ESP_OK ? "OK" : esp_err_to_name(r), id);
+        emit(l);
+    }
+    return ESP_OK;
+}
+
 esp_err_t mic_service_clock_test(void (*emit)(const char*))
 {
+    kodek_uyku_bekcisi uyku_bekcisi;
     char l[200];
     uint8_t id = 0;
     if (i2c_bus_read_reg(A_ES7210, 0x3D, &id, 1) != ESP_OK) { emit("[mic] ES7210 I2C cevap yok"); return ESP_ERR_NOT_FOUND; }
@@ -1007,4 +1155,3 @@ esp_err_t mic_service_clock_test(void (*emit)(const char*))
     i2s_channel_disable(rx); i2s_del_channel(rx);
     return ESP_OK;
 }
-#endif /* TRACKER_FEATURES */

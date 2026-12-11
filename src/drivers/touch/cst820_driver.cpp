@@ -3,10 +3,8 @@
  * @brief CST820 kapasitif dokunmatik denetleyicisi — NAR-ESP32S3 board
  *        (I2C addr 0x15, ortak I2C 15/14, RST=GPIO9, INT=GPIO38)
  *
- * Varyant kalıbı cst816s_128_driver.cpp ile aynı: dosyanın tamamı
- * `#ifdef BOARD_VARIANT_NAR` içinde ve **ft3168_* fonksiyon imzalarını**
- * export eder → main.cpp / ui_service.cpp değişmez. ft3168_driver.cpp NAR
- * build'ında boş translation unit olur.
+ * **ft3168_* fonksiyon imzalarını** export eder (ft3168_driver.h) → main.cpp /
+ * ui_service.cpp değişmez. 2026-12-06: FT3168 sürücüsü emekli kartlarla silindi.
  *
  * CST820 (Hynitron) CST816 ailesinin register yerleşimini kullanır:
  *   0x02 FingerNum, 0x03 XposH ([7:6]=event, [3:0]=X[11:8]), 0x04 XposL,
@@ -17,10 +15,8 @@
  *   1. AUTO-SLEEP: dokunuşsuz ~2 sn sonra chip uyur ve I2C'ye cevap vermez →
  *      init'te 0xFE ile kapatılır (polling düzeni için şart).
  *   2. INT sürekli LOW değil, pulse → ui_service NAR'da da "parmak var"
- *      bilgisini pinden değil chip raporundan okur (LCD128 yolu).
+ *      bilgisini pinden değil chip raporundan okur.
  */
-
-#ifdef BOARD_VARIANT_NAR
 
 #include "ft3168_driver.h"
 #include "../../core/os_config.h"
@@ -183,6 +179,14 @@ esp_err_t ft3168_read(ft3168_point_t* out)
     /* Panel koordinatları native kabul edilir; defansif clamp */
     if (out->x >= CO5300_H_RES) out->x = CO5300_H_RES - 1;
     if (out->y >= CO5300_V_RES) out->y = CO5300_V_RES - 1;
+#ifdef TOUCH_ROTATE_180
+    if (!co5300_yon_cevrik()) {   /* ekran yongada (MADCTL) 180° dönük: dokunmatik de çevrilir; Ayarlar'dan çevrildiyse değil */
+#else
+    if (co5300_get_rotate180()) {   /* ekran yazılımla 180° dönükse dokunmatik de aynı dönüşümle */
+#endif
+        out->x = (uint16_t)(CO5300_H_RES - 1 - out->x);
+        out->y = (uint16_t)(CO5300_V_RES - 1 - out->y);
+    }
 
     return ESP_OK;
 }
@@ -198,4 +202,21 @@ esp_err_t ft3168_suspend(void)
     return ESP_OK;
 }
 
-#endif /* BOARD_VARIANT_NAR */
+/* 2026-12-05 (güç planı A): ekran kapalıyken standby'dan hızlı dönüş. ft3168_init'teki teşhis yoklamaları
+ * (reset sonrası 600 ms'ye kadar) uyanmayı geciktirir; burada yalnız RST darbesi + ayarlar. Çip reset'ten
+ * ~30 ms sonra cevap veriyor (Session 46f ölçümü). */
+esp_err_t ft3168_resume(void)
+{
+    gpio_set_level((gpio_num_t)PIN_TOUCH_RST, 0);
+    vTaskDelay(pdMS_TO_TICKS(5));
+    gpio_set_level((gpio_num_t)PIN_TOUCH_RST, 1);
+    esp_err_t w = ESP_FAIL;
+    for (int i = 0; i < 20 && w != ESP_OK; i++) {          /* en fazla ~200 ms */
+        vTaskDelay(pdMS_TO_TICKS(10));
+        w = cst_write(CST_REG_DIS_AUTOSLEEP, 0x01);
+    }
+    if (w == ESP_OK) w = cst_write(CST_REG_IRQ_CTL, CST_IRQ_EN_TOUCH | CST_IRQ_EN_CHANGE);
+    if (w != ESP_OK) ESP_LOGW(TAG, "CST820 uyandirilamadi (0x%x)", w);
+    return w;
+}
+

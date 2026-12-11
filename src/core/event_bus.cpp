@@ -30,6 +30,8 @@ static const char* TAG = "EventBus";
  * event_bus_get_drop_stats() public API ile debug/health-check dump için. */
 static std::atomic<uint32_t> s_isr_drop_count{0};
 static std::atomic<uint32_t> s_publish_drop_count{0};
+/* 2026-12-07 teşhis: en yüksek kuyruk doluluğu (yalnız okuma amaçlı; yarışta bir örnek kaçabilir) */
+static volatile uint32_t s_max_fill = 0;
 
 // ─── Konfigürasyon ────────────────────────────────────────────────────────────
 #define MAX_SUBS_PER_EVENT  4    // Bir event type'ına max abone sayısı
@@ -113,9 +115,21 @@ void event_bus_publish(event_type_t type, uint32_t data)
 
     for (uint8_t i = 0; i < list->count; i++) {
         if (xQueueSend(list->queues[i], &event, 0) != pdTRUE) {
+            /* 2026-12-05: kuyruk doluysa en ESKİ olay atılır, yenisi girer (ekran kapalıyken arayüz kuyruğu
+             * okumuyor; adım sayısı/pil gibi olaylarda son değer önemli). Uyarı tür başına 60 sn'de bir. */
+            os_event_t old_ev;
+            (void)xQueueReceive(list->queues[i], &old_ev, 0);
+            (void)xQueueSend(list->queues[i], &event, 0);
             s_publish_drop_count.fetch_add(1, std::memory_order_relaxed);   /* audit #2c */
-            ESP_LOGW(TAG, "event %d dropped for subscriber %d (queue full)", type, i);
+            static uint32_t s_last_warn_ms[EVENT_MAX] = {};
+            const uint32_t t = now_ms();
+            if (t - s_last_warn_ms[type] > 60000) {
+                s_last_warn_ms[type] = t;
+                ESP_LOGW(TAG, "event %d: subscriber %d kuyrugu dolu, en eski olay atildi", type, i);
+            }
         }
+        const uint32_t fill = (uint32_t)uxQueueMessagesWaiting(list->queues[i]);
+        if (fill > s_max_fill) s_max_fill = fill;
     }
 }
 
@@ -142,6 +156,8 @@ void IRAM_ATTR event_bus_publish_from_isr(event_type_t type, uint32_t data)
         if (xQueueSendFromISR(list->queues[i], &event, &higher_woken) != pdTRUE) {
             s_isr_drop_count.fetch_add(1, std::memory_order_relaxed);
         }
+        const uint32_t fill = (uint32_t)uxQueueMessagesWaitingFromISR(list->queues[i]);
+        if (fill > s_max_fill) s_max_fill = fill;
     }
 
     if (higher_woken) {
@@ -155,6 +171,13 @@ void event_bus_get_drop_stats(uint32_t* out_isr, uint32_t* out_publish)
 {
     if (out_isr)     *out_isr     = s_isr_drop_count.load(std::memory_order_relaxed);
     if (out_publish) *out_publish = s_publish_drop_count.load(std::memory_order_relaxed);
+}
+
+uint32_t event_bus_take_max_fill(void)
+{
+    const uint32_t m = s_max_fill;
+    s_max_fill = 0;
+    return m;
 }
 
 // ─── event_bus_receive ───────────────────────────────────────────────────────

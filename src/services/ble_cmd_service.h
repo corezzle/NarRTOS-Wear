@@ -16,10 +16,11 @@
  * → NarRTOS CMD servisi → RX'e UTF-8 text yaz → TX notification'larını izle.
  *
  * Kayıt, NimBLE host başlamadan ÖNCE yapılmalı: ble_service_init içinden
- * ble_cmd_gatt_register() çağrılır. LCD128 ve NAR varyantlarında (2026-11-09).
+ * ble_cmd_gatt_register() çağrılır (2026-11-09).
  */
 
 #include <esp_err.h>
+#include <stdbool.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -27,6 +28,10 @@ extern "C" {
 
 /** GATT servisini kaydet — ble_svc_gatt_init() SONRASI, host task ÖNCESİ. */
 esp_err_t ble_cmd_gatt_register(void);
+
+/** Saatten telefona kendiliğinden satır gönder (TX notify). Eşlik uygulaması en az bir kez yazmış olmalı
+ *  (aboneliği o bağlantıda). Gönderildiyse true. 2026-12-06: "@WX?" = hava durumu iste. */
+bool ble_cmd_push(const char* line);
 
 /** Bir satırı bağlı BLE istemcisine TX notify ile yaz (MTU'ya göre parçalı). Bağlantı/abone yoksa
  *  sessizce geçer. command_service `set ble ayna on` iken USB komut yanıtlarını buraya da verir. */

@@ -38,7 +38,7 @@ jobs:
       fail-fast: false
       matrix:
         # Boards published on GitHub. Add a board here to publish it.
-        board: [esp32s3_wearable, esp32s3_18inch, esp32s3_lcd128]
+        board: [nar_esp32s3_saat]
     steps:
       - name: Check tag name
         run: |

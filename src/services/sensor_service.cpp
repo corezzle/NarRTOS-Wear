@@ -12,6 +12,8 @@
  */
 
 #include "sensor_service.h"
+#include "power_service.h"
+#include "../core/os_config.h"
 #include "../drivers/imu/icm42670_driver.h"
 #include "../core/event_bus.h"
 
@@ -52,6 +54,7 @@ static void publish_apex_events(const imu_apex_events_t* ev, const char* src)
     if (wom_pub)      event_bus_publish(EVENT_GESTURE_WRIST_UP, ev->wom_axes);  // eski davranış korunur
     if (ev->step)     event_bus_publish(EVENT_STEP_DETECT, 0);
     if (ev->tilt)     event_bus_publish(EVENT_IMU_TILT, 0);
+    if (wom_pub || ev->tilt) power_service_kick();   /* bilek kaldırma kontrolü hemen */
     if (ev->smd)      event_bus_publish(EVENT_IMU_SMD, 0);
     if (ev->ff)       event_bus_publish(EVENT_IMU_FREEFALL, ev->ff_dur);
     if (ev->lowg)     event_bus_publish(EVENT_IMU_LOWG, 0);
@@ -80,7 +83,8 @@ void sensor_service_init(void)
 void sensor_service_update(void)
 {
     /* APEX kesmesi bekliyor mu? (her tick, 20 Hz) */
-    if (icm42670_int_take()) {
+    /* Hafif uykuda kenar kesmesi kaçabilir; INT1 olay okunana kadar düşük kalır (latched) → seviyeye de bak. */
+    if (icm42670_int_take() || (PIN_IMU_INT1 >= 0 && icm42670_int_level() == 0)) {
         imu_apex_events_t ev;
         if (icm42670_apex_events(&ev) == ESP_OK) publish_apex_events(&ev, "kesme");
     }
@@ -117,7 +121,13 @@ void sensor_service_update(void)
     s_steps_last = hw_steps;
 
     uint32_t total = s_steps_base + hw_steps;
-    event_bus_publish(EVENT_STEP_COUNT, total);
+    /* 2026-12-07 (akıcılık): yalnız adım değişince yayımlanır (eskiden her saniye; UI kuyruğunu boşuna dolduruyordu).
+     * Güncel değer her zaman sensor_service_get_steps() ile okunabilir. */
+    static uint32_t s_steps_published = UINT32_MAX;
+    if (total != s_steps_published) {
+        s_steps_published = total;
+        event_bus_publish(EVENT_STEP_COUNT, total);
+    }
 }
 
 // ─── sensor_service_get_steps ────────────────────────────────────────────────

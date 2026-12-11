@@ -12,14 +12,27 @@
  *   Display&Brightness → Brightness  ☀ ──●── ☀
  */
 
+#include <esp_attr.h>
 #include "settings_app.h"
 #include "../../core/app_manager.h"
 #include "../../core/os_config.h"
 #include "../../drivers/display/co5300_driver.h"
 #include "../../services/time_service.h"
 #include "../../services/power_service.h"   /* Session 34: ortak parlaklık */
+#if defined(NAR_LIGHT_SLEEP)
+#include "../../services/notif_prefs.h"   /* 2026-12-07: Ayarlar → Notifications */
+#include "../../services/notif_visual.h"
+#include "../../services/battery_profile.h"  /* 2026-12-05: Ayarlar → Battery */
+LV_FONT_DECLARE(notif_font_16);
+#define SETTINGS_BATTERY 1
+#endif
 #include "../../services/wifi_service.h"
+#include "../../services/ble_service.h"   /* 2026-12-10: Ayarlar > Bluetooth */
+#include "../../services/card_paste_service.h"   /* 2026-12-07: şifreyi iPhone'dan gir (QR) */
+#include "../../assets/app_icons.h"
 #include "../../services/ui_service.h"
+#include "../../services/ui_prescale.h"   /* 2026-12-07: sabit ölçekli simgeler */
+#include "../../services/kompozitor.h"     /* 2026-12-07: kaydırma önbelleği (NAR_KOMPOZITOR) */
 #include "../../services/unistroke.h"
 #include "../../services/ota_service.h"
 #include "../../drivers/power/axp2101_driver.h"   /* v1.1.1: Güç Rayları sayfası */
@@ -128,7 +141,7 @@ static inline void secure_zero(void* p, size_t n)
 
 typedef struct { uint16_t start; uint16_t count; } stroke_meta_t;
 
-static unistroke_point_t s_stroke_pts[SCRIBBLE_MAX_POINTS];
+EXT_RAM_BSS_ATTR static unistroke_point_t s_stroke_pts[SCRIBBLE_MAX_POINTS];   /* 2026-12-06: PSRAM'e */
 static uint16_t          s_stroke_n   = 0;          /* toplam nokta */
 static stroke_meta_t     s_strokes[SCRIBBLE_MAX_STROKES];
 static uint8_t           s_stroke_count = 0;        /* tamamlanan stroke sayısı */
@@ -177,6 +190,26 @@ static lv_obj_t* s_view_swupdate = NULL;   // Software Updates
 static lv_obj_t* s_view_auto_update = NULL; // General → Otomatik Güncelleme alt sayfası
 static lv_obj_t* s_view_power    = NULL;   // v1.1.1: Güç Rayları (AXP rail toggle'ları + Soft Power Off)
 static lv_obj_t* s_power_content = NULL;
+#ifdef SETTINGS_BATTERY
+static lv_obj_t* s_view_battery    = NULL;   /* 2026-12-05: pil profili */
+static lv_obj_t* s_view_notif      = NULL;   /* 2026-12-07: Notifications (Apple bildirim ayarları) */
+static lv_obj_t* s_view_nfapp      = NULL;   /* 2026-12-07: Notifications → <uygulama> */
+static lv_obj_t* s_view_appview    = NULL;
+static lv_obj_t* s_view_bt         = NULL;   /* 2026-12-10: Bluetooth */
+static lv_obj_t* s_bt_content = NULL, *s_bt_switch = NULL, *s_bt_knob = NULL, *s_bt_durum = NULL;
+static lv_timer_t* s_bt_tmr = NULL;
+static bool      s_bt_was_on_pre_apm = false;
+static lv_obj_t* s_rot_switch = NULL, *s_rot_knob = NULL;   /* 2026-12-08: Rotate Screen (ekranı 180° çevir) */   /* 2026-12-06: App View (Petek / Liste) */
+static lv_obj_t* s_appview_content = NULL;
+static lv_obj_t* s_appview_check[2] = {NULL, NULL};
+static lv_obj_t* s_battery_content = NULL;
+static lv_obj_t* s_bat_check[BP_COUNT] = {};
+static lv_obj_t* s_bat_status = NULL;      /* üstteki anlık pil satırı */
+static lv_obj_t* s_bat_days[BP_COUNT] = {};
+static lv_obj_t* s_to_val = NULL, *s_to_sub = NULL;   /* 2026-12-08: Screen Timeout değeri / alt satır */   /* 2026-12-07: Tap to Wake değişince gün tahmini yenilenir */
+static lv_obj_t* s_tap_val = NULL;
+static lv_timer_t* s_bat_timer = NULL;     /* sayfa görünürken 3 sn'de bir yeniler */
+#endif
 
 /* v1.1.1 → v1.4.47: Güç Rayları sayfasındaki toggle widget'ları.
  * v1.4.47'de schematic re-mapping ile 5 → 9 rail genişledi:
@@ -282,14 +315,8 @@ static void wifi_disable(void)
     ESP_LOGI(TAG, "WiFi OFF");
 }
 
-#ifdef BOARD_VARIANT_LCD128
-/* 240 yuvarlak: içerik sütunu 204px, kenarlardan 18px içeride. */
-#define SETTINGS_SAFE_X 18
-#define SETTINGS_SAFE_W 204
-#else
 #define SETTINGS_SAFE_X 12
 #define SETTINGS_SAFE_W 386
-#endif
 
 static void ntp_sync_task(void* arg)
 {
@@ -314,6 +341,9 @@ static void build_network(lv_obj_t* screen);
 static void build_display(lv_obj_t* screen);
 static void build_airplane(lv_obj_t* screen);
 static void build_power(lv_obj_t* screen);
+#ifdef SETTINGS_BATTERY
+static void build_battery(lv_obj_t* screen);
+#endif
 static void ensure_view(lv_obj_t** view, void (*build)(lv_obj_t*))
 {
     if (*view || !s_screen) return;
@@ -335,6 +365,13 @@ static void hide_all(void)
     if (s_view_swupdate)    lv_obj_add_flag(s_view_swupdate,    LV_OBJ_FLAG_HIDDEN);
     if (s_view_auto_update) lv_obj_add_flag(s_view_auto_update, LV_OBJ_FLAG_HIDDEN);
     if (s_view_power)       lv_obj_add_flag(s_view_power,       LV_OBJ_FLAG_HIDDEN);
+    if (s_view_appview)     lv_obj_add_flag(s_view_appview,     LV_OBJ_FLAG_HIDDEN);
+    if (s_view_bt)          lv_obj_add_flag(s_view_bt,          LV_OBJ_FLAG_HIDDEN);
+    if (s_view_notif)       lv_obj_add_flag(s_view_notif,       LV_OBJ_FLAG_HIDDEN);
+    if (s_view_nfapp)       lv_obj_add_flag(s_view_nfapp,       LV_OBJ_FLAG_HIDDEN);
+#ifdef SETTINGS_BATTERY
+    if (s_view_battery)     lv_obj_add_flag(s_view_battery,     LV_OBJ_FLAG_HIDDEN);
+#endif
 }
 
 /* ─── Apple Watch tarzı slide-in animasyonu ──────────────────────────────────
@@ -362,6 +399,7 @@ static void hide_all(void)
  * eğrinin ilk %25'i (snappy) hâlâ <50 ms — algı olarak hızlı görünür,
  * ama anim'in glide-tail'i mevcut. wear_motion.h QUICK standardıyla hizalı. */
 #define SETTINGS_SLIDE_MS WEAR_ANIM_QUICK   /* 180 ms */
+#define SETTINGS_KOMP_MS  220   /* 2026-12-10: kompozitor kaymasi (~16 ms kare, ~13 kare) */
 
 static void anim_set_x_cb(void* obj, int32_t v)
 {
@@ -392,10 +430,14 @@ static void slide_done_hide_cb(lv_anim_t* a)
 static void slide_forward(lv_obj_t* old_view, lv_obj_t* new_view)
 {
     if (!new_view) return;
+    kompozitor_durdur_tam();   /* 2026-12-10: kaydirma onbellegi acikken gorunum degisirse yeni sayfa panele gitmiyordu */
 
     /* v1.2.2: pending anim'leri iptal et (race fix) */
     lv_anim_delete(new_view, anim_set_x_cb);
     if (old_view) lv_anim_delete(old_view, anim_set_x_cb);
+
+    /* 2026-12-10: kayma kompozitorde (LVGL karesi 30-70 ms idi, giris yavas hissettiriyordu) */
+    if (old_view && kompozitor_gorunum_gecis(old_view, new_view, 1, SETTINGS_KOMP_MS)) return;
 
     /* Yeni view setup: off-screen right (x=LV_HOR_RES), görünür, üstte. */
     lv_obj_set_x(new_view, LV_HOR_RES);
@@ -432,10 +474,13 @@ static void slide_forward(lv_obj_t* old_view, lv_obj_t* new_view)
 static void slide_back(lv_obj_t* old_view, lv_obj_t* target_view)
 {
     if (!target_view) return;
+    kompozitor_durdur_tam();   /* 2026-12-10: kaydirma onbellegi acikken gorunum degisirse yeni sayfa panele gitmiyordu */
 
     /* v1.2.2: pending anim'leri iptal et (race fix) */
     lv_anim_delete(target_view, anim_set_x_cb);
     if (old_view) lv_anim_delete(old_view, anim_set_x_cb);
+
+    if (old_view && kompozitor_gorunum_gecis(old_view, target_view, -1, SETTINGS_KOMP_MS)) return;
 
     /* Target view setup: off-screen left (x=-LV_HOR_RES), görünür. */
     lv_obj_set_x(target_view, -LV_HOR_RES);
@@ -480,6 +525,13 @@ static lv_obj_t* current_visible_view(void)
     if (s_view_swupdate    && !lv_obj_has_flag(s_view_swupdate,    LV_OBJ_FLAG_HIDDEN)) return s_view_swupdate;
     if (s_view_auto_update && !lv_obj_has_flag(s_view_auto_update, LV_OBJ_FLAG_HIDDEN)) return s_view_auto_update;
     if (s_view_power       && !lv_obj_has_flag(s_view_power,       LV_OBJ_FLAG_HIDDEN)) return s_view_power;
+    if (s_view_appview     && !lv_obj_has_flag(s_view_appview,     LV_OBJ_FLAG_HIDDEN)) return s_view_appview;
+    if (s_view_bt          && !lv_obj_has_flag(s_view_bt,          LV_OBJ_FLAG_HIDDEN)) return s_view_bt;
+    if (s_view_nfapp       && !lv_obj_has_flag(s_view_nfapp,       LV_OBJ_FLAG_HIDDEN)) return s_view_nfapp;
+    if (s_view_notif       && !lv_obj_has_flag(s_view_notif,       LV_OBJ_FLAG_HIDDEN)) return s_view_notif;
+#ifdef SETTINGS_BATTERY
+    if (s_view_battery     && !lv_obj_has_flag(s_view_battery,     LV_OBJ_FLAG_HIDDEN)) return s_view_battery;
+#endif
     return NULL;
 }
 
@@ -528,9 +580,20 @@ static void go_auto_update_cb(lv_event_t* e)
     if (old == s_view_auto_update) return;
     slide_forward(old, s_view_auto_update);
 }
+static void wifi_val_apply(void* arg);
+static inline void toggle_set_checked(lv_obj_t* outer, lv_obj_t* knob, bool on);
 static void go_network_cb(lv_event_t* e)
 {
     (void)e;
+    /* 2026-12-10: Kontrol Merkezi'nde değişen Wi-Fi tercihi burada da görünsün (görünüm önbellekte kalıyor) */
+    {
+        const bool pref = wifi_service_get_user_preference();
+        if (pref != s_wifi_enabled && s_view_network) {
+            s_wifi_enabled = pref;
+            if (s_wifi_switch && s_wifi_knob) toggle_set_checked(s_wifi_switch, s_wifi_knob, pref);
+            lv_async_call(wifi_val_apply, (void*)(uintptr_t)(pref ? 1 : 0));
+        } else s_wifi_enabled = pref;
+    }
     ensure_view(&s_view_network, build_network);
     lv_obj_t* old = current_visible_view();
     if (old == s_view_network) return;
@@ -569,6 +632,45 @@ static void go_power_cb(lv_event_t* e)
     if (old == s_view_power) return;
     slide_forward(old, s_view_power);
 }
+static void go_location_cb(lv_event_t* e) { (void)e; app_manager_launch(APP_ID_LOCATION); }   /* 2026-12-07 */
+static void go_notif_cb(lv_event_t* e);   /* 2026-12-07: Notifications sayfası (dosya sonunda) */
+/* ── 2026-12-10 Ayarlar > Bluetooth (kullanıcı: "BLE ayarlarda ayrı olsun"). Kontrol Merkezi kutucuğuyla aynı kalıcı
+ * tercih (ble_service_set_user_enabled). Kapalı: telefon bağlantısı kesilir, bildirim gelmez. Wi-Fi'dan bağımsız. ── */
+static inline void toggle_set_checked(lv_obj_t* outer, lv_obj_t* knob, bool on);
+static void bt_durum_yaz(void);
+static void build_bt(lv_obj_t* screen);
+static void go_bt_cb(lv_event_t* e)
+{
+    (void)e;
+    ensure_view(&s_view_bt, build_bt);
+    if (s_bt_switch && s_bt_knob) toggle_set_checked(s_bt_switch, s_bt_knob, ble_service_user_enabled());   /* Kontrol Merkezi'nde değişmiş olabilir */
+    bt_durum_yaz();
+    lv_obj_t* old = current_visible_view();
+    if (old == s_view_bt) return;
+    slide_forward(old, s_view_bt);
+}
+
+static void build_appview(lv_obj_t* screen);
+static void go_appview_cb(lv_event_t* e)
+{
+    (void)e;
+    ensure_view(&s_view_appview, build_appview);
+    lv_obj_t* old = current_visible_view();
+    if (old == s_view_appview) return;
+    slide_forward(old, s_view_appview);
+}
+#ifdef SETTINGS_BATTERY
+static void bat_status_update(void);
+static void go_battery_cb(lv_event_t* e)
+{
+    (void)e;
+    ensure_view(&s_view_battery, build_battery);
+    bat_status_update();   /* sayfaya her girişte taze değer */
+    lv_obj_t* old = current_visible_view();
+    if (old == s_view_battery) return;
+    slide_forward(old, s_view_battery);
+}
+#endif
 
 /* Forward decl — swupdate view'ı build_software_update'te poll timer kuruyor;
  * geri tıklandığında timer'ı temizlemek gerekiyor. */
@@ -691,23 +793,14 @@ static void wifi_list_update(void* data)
                 else if (conn_ap->rssi >= -72) bars = 2;
                 else                            bars = 1;
             }
-#ifdef BOARD_VARIANT_LCD128
-            const int32_t BW = 4, BH_MAX = 16, BH_STEP = 4, BGAP = 3, BAR_X0 = 10;
-#else
             const int32_t BW = 5, BH_MAX = 22, BH_STEP = 6, BGAP = 4, BAR_X0 = 14;
-#endif
             for (int b = 0; b < 3; b++) {
                 int32_t bh = BH_MAX - (2 - b) * BH_STEP;
                 lv_obj_t* br = lv_obj_create(s_connected_row);
                 lv_obj_remove_style_all(br);
                 lv_obj_set_size(br, BW, bh);
-#ifdef BOARD_VARIANT_LCD128
-                lv_obj_set_pos(br, BAR_X0 + b * (BW + BGAP),
-                               (48 - BH_MAX) / 2 + (BH_MAX - bh));
-#else
                 lv_obj_set_pos(br, BAR_X0 + b * (BW + BGAP),
                                (68 - BH_MAX) / 2 + (BH_MAX - bh));
-#endif
                 lv_color_t col = (b < bars) ? lv_color_white()
                                              : lv_color_make(0x44, 0x44, 0x48);
                 lv_obj_set_style_bg_color(br, col, 0);
@@ -723,37 +816,19 @@ static void wifi_list_update(void* data)
              * lock'lar → uzun SSID'lerde scroll-circular wraparound. */
             lv_obj_t* ssid_lbl = lv_label_create(s_connected_row);
             lv_obj_set_style_text_color(ssid_lbl, lv_color_white(), 0);
-#ifdef BOARD_VARIANT_LCD128
-            lv_obj_set_style_text_font(ssid_lbl, &lv_font_montserrat_14, 0);
-            lv_label_set_long_mode(ssid_lbl, LV_LABEL_LONG_DOT);
-            lv_obj_set_width(ssid_lbl, 92);
-#else
             lv_obj_set_style_text_font(ssid_lbl, &lv_font_montserrat_20, 0);
             lv_label_set_long_mode(ssid_lbl, LV_LABEL_LONG_DOT);
             lv_obj_set_width(ssid_lbl, 210);
-#endif
             lv_label_set_text(ssid_lbl, s_connected_ssid);
-#ifdef BOARD_VARIANT_LCD128
-            lv_obj_align(ssid_lbl, LV_ALIGN_LEFT_MID, 30, 0);
-
-            /* "Connected" etiketi — iOS yeşili */
-#else
             lv_obj_align(ssid_lbl, LV_ALIGN_LEFT_MID, 50, 0);
 
             /* "Connected" etiketi — iOS yeşili */
-#endif
             lv_obj_t* conn_lbl = lv_label_create(s_connected_row);
             lv_obj_set_style_text_color(conn_lbl,
                 lv_color_make(0x30, 0xD1, 0x58), 0);
-#ifdef BOARD_VARIANT_LCD128
-            lv_obj_set_style_text_font(conn_lbl,
-                &lv_font_montserrat_12, 0);
-            lv_obj_align(conn_lbl, LV_ALIGN_RIGHT_MID, -8, 0);
-#else
             lv_obj_set_style_text_font(conn_lbl,
                 &lv_font_montserrat_16, 0);
             lv_obj_align(conn_lbl, LV_ALIGN_RIGHT_MID, -14, 0);
-#endif
             lv_label_set_text(conn_lbl, "Connected");
 
             lv_obj_clear_flag(s_connected_row, LV_OBJ_FLAG_HIDDEN);
@@ -763,18 +838,9 @@ static void wifi_list_update(void* data)
     }
 
     /* NETWORKS etiketi + liste y konumu: bağlı satır varsa aşağı kayar */
-#ifdef BOARD_VARIANT_LCD128
-    const int32_t NET_Y_BASE  = 72;
-    const int32_t LIST_Y_BASE = 92;
-#else
     const int32_t NET_Y_BASE  = 110;
     const int32_t LIST_Y_BASE = 132;
-#endif
-#ifdef BOARD_VARIANT_LCD128
-    const int32_t SHIFT       = 58;  /* bağlı satır 48 + 10 boşluk */
-#else
     const int32_t SHIFT       = 78;  /* bağlı satır 68 + 10 boşluk */
-#endif
     if (s_wifi_section_lbl)
         lv_obj_set_y(s_wifi_section_lbl, have_connected ? NET_Y_BASE + SHIFT
                                                          : NET_Y_BASE);
@@ -784,24 +850,15 @@ static void wifi_list_update(void* data)
     if (res->count == 0) {
         lv_obj_t* lbl = lv_label_create(s_wifi_list);
         lv_obj_set_style_text_color(lbl, lv_color_make(0x8E, 0x8E, 0x93), 0);
-#ifdef BOARD_VARIANT_LCD128
-        lv_obj_set_style_text_font(lbl, &lv_font_montserrat_14, 0);
-        lv_obj_set_pos(lbl, 16, 12);
-#else
         lv_obj_set_style_text_font(lbl, &lv_font_montserrat_20, 0);
         lv_obj_set_pos(lbl, 20, 16);
-#endif
         lv_label_set_text(lbl, have_connected ? "No Other Networks"
                                                : "No Networks Found");
         free(res);
         return;
     }
 
-#ifdef BOARD_VARIANT_LCD128
-    const int32_t ROW_H   = 44;
-#else
     const int32_t ROW_H   = 68;
-#endif
     const int32_t ROW_GAP = 6;
     int32_t y = 0;
 
@@ -842,13 +899,8 @@ static void wifi_list_update(void* data)
         if (ap->rssi >= -60) bars = 3;
         else if (ap->rssi >= -72) bars = 2;
 
-#ifdef BOARD_VARIANT_LCD128
-        const int32_t BW = 4, BH_MAX = 16, BH_STEP = 4, BGAP = 3;
-        const int32_t BAR_X0 = 10;
-#else
         const int32_t BW = 5, BH_MAX = 22, BH_STEP = 6, BGAP = 4;
         const int32_t BAR_X0 = 14;
-#endif
         for (int b = 0; b < 3; b++) {
             int32_t bh = BH_MAX - (2 - b) * BH_STEP;  /* 10, 16, 22 */
             lv_obj_t* br = lv_obj_create(row);
@@ -870,23 +922,11 @@ static void wifi_list_update(void* data)
         /* SSID label — long_mode set'i width'ten ÖNCE olmalı (LVGL 9.2). */
         lv_obj_t* ssid = lv_label_create(row);
         lv_obj_set_style_text_color(ssid, lv_color_white(), 0);
-#ifdef BOARD_VARIANT_LCD128
-        lv_obj_set_style_text_font(ssid, &lv_font_montserrat_14, 0);
-#else
         lv_obj_set_style_text_font(ssid, &lv_font_montserrat_20, 0);
-#endif
         lv_label_set_long_mode(ssid, LV_LABEL_LONG_DOT);
-#ifdef BOARD_VARIANT_LCD128
-        lv_obj_set_width(ssid, 120);
-#else
         lv_obj_set_width(ssid, 280);
-#endif
         lv_label_set_text(ssid, ap->ssid[0] ? ap->ssid : "(hidden)");
-#ifdef BOARD_VARIANT_LCD128
-        lv_obj_align(ssid, LV_ALIGN_LEFT_MID, 36, 0);
-#else
         lv_obj_align(ssid, LV_ALIGN_LEFT_MID, 50, 0);
-#endif
         lv_obj_clear_flag(ssid, LV_OBJ_FLAG_CLICKABLE);
         lv_obj_add_flag(ssid, LV_OBJ_FLAG_EVENT_BUBBLE);
 
@@ -1042,11 +1082,7 @@ static lv_obj_t* make_overlay_base(void)
 {
     lv_obj_t* ov = lv_obj_create(lv_scr_act());
     lv_obj_remove_style_all(ov);
-#ifdef BOARD_VARIANT_LCD128
-    lv_obj_set_size(ov, 240, 240);
-#else
     lv_obj_set_size(ov, 410, 502);
-#endif
     lv_obj_set_pos(ov, 0, 0);
     lv_obj_set_style_bg_color(ov, lv_color_black(), 0);
     lv_obj_set_style_bg_opa(ov, LV_OPA_COVER, 0);
@@ -1068,15 +1104,9 @@ static void show_connecting_overlay(const char* ssid)
     /* İptal butonu — absolute pos */
     lv_obj_t* cancel = lv_label_create(ov);
     lv_obj_set_style_text_color(cancel, lv_color_make(0x0A, 0x84, 0xFF), 0);
-#ifdef BOARD_VARIANT_LCD128
-    lv_obj_set_style_text_font(cancel, &lv_font_montserrat_14, 0);
-    lv_obj_set_pos(cancel, 48, 16);
-    lv_label_set_text(cancel, LV_SYMBOL_LEFT " Cancel");
-#else
     lv_obj_set_style_text_font(cancel, &lv_font_montserrat_20, 0);
     lv_obj_set_pos(cancel, 16, 26);
     lv_label_set_text(cancel, LV_SYMBOL_LEFT "  Cancel");
-#endif
     lv_obj_add_flag(cancel, LV_OBJ_FLAG_CLICKABLE);
     /* v1.4.64: 14 → 28 (Apple HIG min 44×44 touch hedefi) */
     lv_obj_set_ext_click_area(cancel, 28);
@@ -1089,17 +1119,10 @@ static void show_connecting_overlay(const char* ssid)
     snprintf(buf, sizeof(buf), "Connecting to\n\"%s\"", ssid);
     s_conn_status_lbl = lv_label_create(ov);
     lv_obj_set_style_text_color(s_conn_status_lbl, lv_color_white(), 0);
-#ifdef BOARD_VARIANT_LCD128
-    lv_obj_set_style_text_font(s_conn_status_lbl, &lv_font_montserrat_14, 0);
-    lv_obj_set_style_text_align(s_conn_status_lbl, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_set_size(s_conn_status_lbl, 180, LV_SIZE_CONTENT);
-    lv_obj_set_pos(s_conn_status_lbl, 30, 100);
-#else
     lv_obj_set_style_text_font(s_conn_status_lbl, &lv_font_montserrat_20, 0);
     lv_obj_set_style_text_align(s_conn_status_lbl, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_size(s_conn_status_lbl, 360, LV_SIZE_CONTENT);
     lv_obj_set_pos(s_conn_status_lbl, 25, 220);
-#endif
     lv_label_set_text(s_conn_status_lbl, buf);
 }
 
@@ -1270,10 +1293,6 @@ static void pw_set_input_mode(pw_input_mode_t mode)
         // KRİTİK: Tüm overlay'i invalidate → eski OK butonunun yeşil
         // piksel kalıntıları (y=416 civarı) tamamen temizlenir.
         if (s_conn_overlay) lv_obj_invalidate(s_conn_overlay);
-#ifdef BOARD_VARIANT_LCD128
-        /* Klavye alt kenarı 188'de bitiyor — kalem butonu alt-ortaya. */
-        if (s_pw_mode_btn) lv_obj_set_pos(s_pw_mode_btn, 105, 200);
-#endif
 
         // Klavyeyi yarat (yoksa)
         if (!s_pw_keyboard && s_conn_overlay) {
@@ -1340,13 +1359,8 @@ static void pw_set_input_mode(pw_input_mode_t mode)
             lv_obj_set_align(s_pw_keyboard, LV_ALIGN_TOP_LEFT);
             // 4 satırlı düzen için biraz daha yüksek alan: y=130..390
             // (260 px). Yuvarlak köşe maskesi (≥y~395) altta 5 px boşluk.
-#ifdef BOARD_VARIANT_LCD128
-            lv_obj_set_size(s_pw_keyboard, 208, 132);
-            lv_obj_set_pos(s_pw_keyboard, 16, 56);
-#else
             lv_obj_set_size(s_pw_keyboard, 410, 260);
             lv_obj_set_pos(s_pw_keyboard, 0, 130);
-#endif
 
             // ─── iPhone-vari klavye stili (kahverengimsi sıcak ton) ─────
             // Referans: iOS klavye sıcak tema.
@@ -1436,11 +1450,7 @@ static void pw_set_input_mode(pw_input_mode_t mode)
         // Mod toggle etiketi — invalidate buton container'ı, eski label
         // pikselleri arka planda kalıp "ghost text" oluşturmasın.
         if (s_pw_mode_btn_lbl)
-#ifdef BOARD_VARIANT_LCD128
-            lv_label_set_text(s_pw_mode_btn_lbl, LV_SYMBOL_EDIT);
-#else
             lv_label_set_text(s_pw_mode_btn_lbl, "Scribble");
-#endif
         if (s_pw_mode_btn) lv_obj_invalidate(s_pw_mode_btn);
     } else {
         // SCRIBBLE moduna dön
@@ -1449,18 +1459,11 @@ static void pw_set_input_mode(pw_input_mode_t mode)
             s_pw_keyboard = NULL;
         }
         if (s_pw_scribble)  lv_obj_clear_flag(s_pw_scribble,  LV_OBJ_FLAG_HIDDEN);
-#ifdef BOARD_VARIANT_LCD128
-        if (s_pw_mode_btn) lv_obj_set_pos(s_pw_mode_btn, 160, 190);
-#endif
         if (s_pw_del_btn)   lv_obj_clear_flag(s_pw_del_btn,   LV_OBJ_FLAG_HIDDEN);
         if (s_pw_ok_btn)    lv_obj_clear_flag(s_pw_ok_btn,    LV_OBJ_FLAG_HIDDEN);
         if (s_pw_space_btn) lv_obj_clear_flag(s_pw_space_btn, LV_OBJ_FLAG_HIDDEN);
         if (s_pw_mode_btn_lbl)
-#ifdef BOARD_VARIANT_LCD128
-            lv_label_set_text(s_pw_mode_btn_lbl, LV_SYMBOL_KEYBOARD);
-#else
             lv_label_set_text(s_pw_mode_btn_lbl, "Keyboard");
-#endif
         if (s_conn_overlay) lv_obj_invalidate(s_conn_overlay);
     }
 }
@@ -1817,6 +1820,113 @@ static void scribble_undo_or_delchar(void)
     pw_backspace();
 }
 
+
+/* ── 2026-12-07: Wi-Fi şifresini iPhone'dan gir (QR) ─────────────────────────
+ * Ortak telefon bağlantısı (card_paste_service: şifreli geçici erişim noktası + sayfa) kullanılır. 1. QR telefonu
+ * saatin ağına katar, katılınca QR sayfa adresine döner (kamera Safari'de açar). Sayfada ağ adı hazır gelir
+ * (card_paste_set_ssid_hint), kullanıcı yalnız şifreyi yazar. Şifre gelince erişim noktası kapanır ve Ayarlar'ın
+ * kendi bağlanma akışı (show_connecting_overlay + on_ap_connect_result) çalışır.
+ * Güç: Wi-Fi yalnız bu pencere açıkken (en çok CARD_PASTE_TIMEOUT_S), iptalde / şifre gelince hemen kapanır. */
+static lv_obj_t*   s_qr_ov = NULL;
+static lv_obj_t*   s_qr_code = NULL;
+static lv_obj_t*   s_qr_title = NULL;
+static lv_obj_t*   s_qr_hint = NULL;
+static lv_timer_t* s_qr_timer = NULL;
+static bool        s_qr_url_shown = false;
+
+static void qr_portal_close(bool stop_portal)
+{
+    if (s_qr_timer) { lv_timer_delete(s_qr_timer); s_qr_timer = NULL; }
+    if (stop_portal) card_paste_stop();
+    card_paste_set_ssid_hint(NULL);
+    if (s_qr_ov) { lv_obj_delete_async(s_qr_ov); s_qr_ov = NULL; }
+    s_qr_code = s_qr_title = s_qr_hint = NULL;
+}
+
+static void qr_portal_poll(lv_timer_t*)
+{
+    if (!s_conn_overlay) { qr_portal_close(true); return; }   /* şifre ekranı kapandı (geri tuşu) */
+    power_service_user_activity(POWER_WAKE_SRC_TOUCH);   /* telefonla uğraşırken ekran kararmasın */
+    if (!s_qr_url_shown && card_paste_client_joined() && s_qr_code) {
+        s_qr_url_shown = true;
+        static const char url[] = "http://192.168.4.1/";
+        lv_qrcode_update(s_qr_code, url, sizeof url - 1);
+        if (s_qr_title) lv_label_set_text(s_qr_title, "2. Scan again");
+        if (s_qr_hint)  lv_label_set_text(s_qr_hint, "Type the password on the page\nand tap Save Wi-Fi.");
+    }
+    char ss[33], pw[65];
+    if (card_paste_take_net(ss, sizeof ss, pw, sizeof pw)) {
+        qr_portal_close(true);
+        strlcpy(s_pending_ssid, ss, sizeof s_pending_ssid);   /* sayfada ağ adı değiştirilmiş olabilir */
+        ESP_LOGI(TAG, "Wi-Fi bilgisi telefondan geldi: %s", s_pending_ssid);
+        show_connecting_overlay(s_pending_ssid);
+        wifi_service_connect_to_ap(s_pending_ssid, pw, on_ap_connect_result, NULL);
+        secure_zero(pw, sizeof pw);
+        return;
+    }
+    if (!card_paste_running()) qr_portal_close(false);   /* zaman aşımı */
+}
+
+static void qr_portal_open(void*)
+{
+    if (s_qr_ov) return;
+    card_paste_set_ssid_hint(s_pending_ssid);
+    if (card_paste_start() != ESP_OK) { card_paste_set_ssid_hint(NULL); ESP_LOGW(TAG, "telefon baglantisi acilamadi"); return; }
+    s_qr_url_shown = false;
+    s_qr_ov = lv_obj_create(lv_layer_top());
+    lv_obj_remove_style_all(s_qr_ov);
+    lv_obj_set_size(s_qr_ov, 410, 502);
+    lv_obj_set_style_bg_color(s_qr_ov, lv_color_black(), 0);
+    lv_obj_set_style_bg_opa(s_qr_ov, LV_OPA_COVER, 0);
+    lv_obj_add_flag(s_qr_ov, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(s_qr_ov, LV_OBJ_FLAG_SCROLLABLE);
+
+    s_qr_title = lv_label_create(s_qr_ov);
+    lv_obj_set_style_text_font(s_qr_title, &lv_font_montserrat_24, 0);
+    lv_obj_set_style_text_color(s_qr_title, lv_color_white(), 0);
+    lv_label_set_text(s_qr_title, "1. Scan with iPhone");
+    lv_obj_align(s_qr_title, LV_ALIGN_TOP_MID, 0, 34);
+
+    lv_obj_t* panel = lv_obj_create(s_qr_ov);   /* QR beyaz çerçeve (sessiz bölge) */
+    lv_obj_remove_style_all(panel);
+    lv_obj_set_size(panel, 236, 236);
+    lv_obj_set_style_bg_color(panel, lv_color_white(), 0);
+    lv_obj_set_style_bg_opa(panel, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(panel, 16, 0);
+    lv_obj_align(panel, LV_ALIGN_TOP_MID, 0, 76);
+    char wq[96]; card_paste_wifi_qr(wq, sizeof wq);
+    s_qr_code = lv_qrcode_create(panel);
+    lv_qrcode_set_size(s_qr_code, 212);
+    lv_qrcode_set_dark_color(s_qr_code, lv_color_black());
+    lv_qrcode_set_light_color(s_qr_code, lv_color_white());
+    lv_qrcode_update(s_qr_code, wq, (uint32_t)strlen(wq));
+    lv_obj_center(s_qr_code);
+
+    s_qr_hint = lv_label_create(s_qr_ov);
+    lv_obj_set_style_text_font(s_qr_hint, &lv_font_montserrat_16, 0);
+    lv_obj_set_style_text_color(s_qr_hint, lv_color_make(0x9A, 0x9A, 0x9F), 0);
+    lv_obj_set_style_text_align(s_qr_hint, LV_TEXT_ALIGN_CENTER, 0);
+    lv_label_set_text_fmt(s_qr_hint, "Camera joins the watch, then the\npage opens with %.20s filled in.", s_pending_ssid);
+    lv_obj_align(s_qr_hint, LV_ALIGN_TOP_MID, 0, 322);
+
+    lv_obj_t* cb = lv_obj_create(s_qr_ov);
+    lv_obj_remove_style_all(cb);
+    lv_obj_set_size(cb, 200, 64);
+    lv_obj_align(cb, LV_ALIGN_BOTTOM_MID, 0, -40);
+    lv_obj_set_style_radius(cb, 32, 0);
+    lv_obj_set_style_bg_color(cb, lv_color_make(0x2C, 0x2C, 0x2E), 0);
+    lv_obj_set_style_bg_opa(cb, LV_OPA_COVER, 0);
+    lv_obj_add_flag(cb, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_t* cl = lv_label_create(cb);
+    lv_obj_set_style_text_font(cl, &lv_font_montserrat_20, 0);
+    lv_obj_set_style_text_color(cl, lv_color_white(), 0);
+    lv_label_set_text(cl, "Cancel");
+    lv_obj_center(cl);
+    lv_obj_add_event_cb(cb, [](lv_event_t*) { qr_portal_close(true); }, LV_EVENT_CLICKED, NULL);
+
+    s_qr_timer = lv_timer_create(qr_portal_poll, 500, NULL);
+}
+
 /* Şifre giriş ekranı — Apple Watch Scribble tarzı elyazısı girişi
  *
  * Düzen (410×502):
@@ -1849,15 +1959,9 @@ static void show_pw_overlay(const char* ssid)
     /* Cancel — sol üst */
     lv_obj_t* cancel_lbl = lv_label_create(ov);
     lv_obj_set_style_text_color(cancel_lbl, lv_color_make(0x0A,0x84,0xFF), 0);
-#ifdef BOARD_VARIANT_LCD128
-    lv_obj_set_style_text_font(cancel_lbl,  &lv_font_montserrat_14, 0);
-    lv_obj_set_pos(cancel_lbl, 46, 14);
-    lv_label_set_text(cancel_lbl, LV_SYMBOL_LEFT);   /* dar ekran: sadece ok */
-#else
     lv_obj_set_style_text_font(cancel_lbl,  &lv_font_montserrat_16, 0);
     lv_obj_set_pos(cancel_lbl, 34, 28);
     lv_label_set_text(cancel_lbl, LV_SYMBOL_LEFT " Cancel");
-#endif
     lv_obj_add_flag(cancel_lbl, LV_OBJ_FLAG_CLICKABLE);
     /* v1.4.64: 14 → 24 (font 16 daha küçük, 28 yan komşu element'le çakışır) */
     lv_obj_set_ext_click_area(cancel_lbl, 24);
@@ -1870,31 +1974,17 @@ static void show_pw_overlay(const char* ssid)
     lv_obj_set_style_text_color(ssid_lbl, lv_color_white(), 0);
     lv_obj_set_style_text_font(ssid_lbl,  &lv_font_montserrat_16, 0);
     lv_obj_set_style_text_align(ssid_lbl, LV_TEXT_ALIGN_CENTER, 0);
-#ifdef BOARD_VARIANT_LCD128
-    lv_obj_set_size(ssid_lbl, 84, 18);   /* tek satır — sarma yok, DOT keser */
-    lv_obj_set_pos(ssid_lbl, (240-84)/2, 14);
-#else
     lv_obj_set_size(ssid_lbl, 150, LV_SIZE_CONTENT);
     lv_obj_set_pos(ssid_lbl, (410-150)/2, 30);
-#endif
     lv_label_set_long_mode(ssid_lbl, LV_LABEL_LONG_DOT);
     lv_label_set_text(ssid_lbl, ssid);
 
     /* Join — sağ üst */
     lv_obj_t* join_lbl = lv_label_create(ov);
     lv_obj_set_style_text_color(join_lbl, lv_color_make(0x0A,0x84,0xFF), 0);
-#ifdef BOARD_VARIANT_LCD128
-    lv_obj_set_style_text_font(join_lbl,  &lv_font_montserrat_14, 0);
-    lv_obj_set_pos(join_lbl, 168, 14);
-#else
     lv_obj_set_style_text_font(join_lbl,  &lv_font_montserrat_16, 0);
     lv_obj_set_pos(join_lbl, 336, 28);
-#endif
-#ifdef BOARD_VARIANT_LCD128
-    lv_label_set_text(join_lbl, LV_SYMBOL_OK);   /* dar serit: sadece onay isareti */
-#else
     lv_label_set_text(join_lbl, "Join");
-#endif
     lv_obj_add_flag(join_lbl, LV_OBJ_FLAG_CLICKABLE);
     /* v1.4.64: 14 → 24 (font 16 küçük, 28 SSID label'ıyla çakışır) */
     lv_obj_set_ext_click_area(join_lbl, 24);
@@ -1905,13 +1995,8 @@ static void show_pw_overlay(const char* ssid)
     /* Separator — y=62 */
     lv_obj_t* sep = lv_obj_create(ov);
     lv_obj_remove_style_all(sep);
-#ifdef BOARD_VARIANT_LCD128
-    lv_obj_set_size(sep, 240, 1);
-    lv_obj_set_pos(sep, 0, 34);
-#else
     lv_obj_set_size(sep, 410, 1);
     lv_obj_set_pos(sep, 0, 62);
-#endif
     lv_obj_set_style_bg_color(sep, lv_color_make(0x2C,0x2C,0x2E), 0);
     lv_obj_set_style_bg_opa(sep, LV_OPA_COVER, 0);
     lv_obj_clear_flag(sep, (lv_obj_flag_t)(LV_OBJ_FLAG_CLICKABLE |
@@ -1932,13 +2017,28 @@ static void show_pw_overlay(const char* ssid)
     lv_textarea_set_placeholder_text(s_pw_textarea, "");
     /* Tamponu sıfırla — overlay her açıldığında temiz başlasın. */
     pw_reset_buffer();
-#ifdef BOARD_VARIANT_LCD128
-    lv_obj_set_size(s_pw_textarea, 180, 24);
-    lv_obj_set_pos(s_pw_textarea, 30, 36);
-#else
-    lv_obj_set_size(s_pw_textarea, 330, 42);
+    lv_obj_set_size(s_pw_textarea, 272, 42);   /* 2026-12-07: sağında iPhone QR düğmesi */
     lv_obj_set_pos(s_pw_textarea, 40, 68);
-#endif
+    {
+        lv_obj_t* qb = lv_obj_create(ov);
+        lv_obj_remove_style_all(qb);
+        lv_obj_set_size(qb, 50, 46);
+        lv_obj_set_pos(qb, 320, 66);
+        lv_obj_set_style_radius(qb, 12, 0);
+        lv_obj_set_style_bg_color(qb, lv_color_make(0x0A, 0x2A, 0x4A), 0);
+        lv_obj_set_style_bg_opa(qb, LV_OPA_COVER, 0);
+        lv_obj_set_ext_click_area(qb, 10);
+        lv_obj_add_flag(qb, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_remove_flag(qb, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_t* qi = lv_image_create(qb);
+        lv_image_set_src(qi, &app_icon_card);
+        lv_image_set_scale(qi, 256 * 34 / 60);
+        lv_obj_set_style_image_recolor(qi, lv_color_make(0x0A, 0x84, 0xFF), 0);
+        lv_obj_set_style_image_recolor_opa(qi, LV_OPA_COVER, 0);
+        lv_obj_center(qi);
+        lv_obj_remove_flag(qi, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_add_event_cb(qb, [](lv_event_t*) { lv_async_call(qr_portal_open, NULL); }, LV_EVENT_CLICKED, NULL);
+    }
     lv_obj_clear_flag(s_pw_textarea, LV_OBJ_FLAG_SCROLL_ON_FOCUS);
     /* Textarea'yı tıklanamaz yap: dokunduğunda klavye açmak istemiyoruz,
      * sadece scribble üzerinden yazılıyor. */
@@ -1947,11 +2047,7 @@ static void show_pw_overlay(const char* ssid)
     lv_obj_set_style_border_width(s_pw_textarea, 0, LV_PART_MAIN);
     lv_obj_set_style_radius(s_pw_textarea, 0, LV_PART_MAIN);
     lv_obj_set_style_text_color(s_pw_textarea, lv_color_white(), LV_PART_MAIN);
-#ifdef BOARD_VARIANT_LCD128
-    lv_obj_set_style_text_font(s_pw_textarea, &lv_font_montserrat_16, LV_PART_MAIN);
-#else
     lv_obj_set_style_text_font(s_pw_textarea, &lv_font_montserrat_24, LV_PART_MAIN);
-#endif
     lv_obj_set_style_text_align(s_pw_textarea, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN);
     lv_obj_set_style_text_letter_space(s_pw_textarea, 3, LV_PART_MAIN);
     lv_obj_set_style_pad_all(s_pw_textarea, 4, LV_PART_MAIN);
@@ -1998,13 +2094,8 @@ static void show_pw_overlay(const char* ssid)
      * lv_obj_invalidate(scribble) tüm çakışan bölgeyi de re-render'a
      * sokuyor ve OK butonu kısa süre "bozulmuş" yeşil görünümünde
      * sıçrıyordu. Çakışmayı kaldırmak artefaktı da yok ediyor. */
-#ifdef BOARD_VARIANT_LCD128
-    lv_obj_set_size(s_pw_scribble, 240, 114);
-    lv_obj_set_pos(s_pw_scribble, 0, 72);
-#else
     lv_obj_set_size(s_pw_scribble, 410, 295);
     lv_obj_set_pos(s_pw_scribble, 0, 115);
-#endif
     lv_obj_set_style_bg_color(s_pw_scribble, lv_color_make(0x0A,0x0A,0x0A), 0);
     lv_obj_set_style_bg_opa(s_pw_scribble, LV_OPA_COVER, 0);
     lv_obj_set_style_border_width(s_pw_scribble, 0, 0);
@@ -2101,20 +2192,11 @@ static void show_pw_overlay(const char* ssid)
      * en uç butonun (x=40, y=454) köşe mesafesi √(40²+48²)≈62 > clip bölgesi
      * → güvenli. Buton yüksekliği 44→38, Y 428→416 taşındı; köşe clip'i
      * tamamen gitti. */
-#ifdef BOARD_VARIANT_LCD128
-    const int32_t BAR_Y = 190;
-    const int32_t BAR_H = 28;
-#else
     const int32_t BAR_Y = 416;
     const int32_t BAR_H = 38;
-#endif
 
     /* DEL — son stroke'u geri al; ekran boşsa son karakteri sil */
-#ifdef BOARD_VARIANT_LCD128
-    s_pw_del_btn = mk_btn(ov, 51, BAR_Y, 30, BAR_H, LV_SYMBOL_BACKSPACE,
-#else
     s_pw_del_btn = mk_btn(ov, 40, BAR_Y, 58, BAR_H, LV_SYMBOL_BACKSPACE,
-#endif
            lv_color_white(), [](lv_event_t* e){
         (void)e;
         scribble_undo_or_delchar();
@@ -2134,13 +2216,8 @@ static void show_pw_overlay(const char* ssid)
     lv_obj_t* ok_btn = lv_obj_create(ov);
     s_pw_ok_btn = ok_btn;
     lv_obj_remove_style_all(ok_btn);
-#ifdef BOARD_VARIANT_LCD128
-    lv_obj_set_size(ok_btn, 30, BAR_H);
-    lv_obj_set_pos(ok_btn, 84, BAR_Y);
-#else
     lv_obj_set_size(ok_btn, 58, BAR_H);
     lv_obj_set_pos(ok_btn, 113, BAR_Y);
-#endif
     lv_obj_set_style_bg_color(ok_btn, ok_bg, 0);
     lv_obj_set_style_bg_opa(ok_btn, LV_OPA_COVER, 0);
     lv_obj_set_style_radius(ok_btn, 12, 0);
@@ -2170,11 +2247,7 @@ static void show_pw_overlay(const char* ssid)
     }, LV_EVENT_CLICKED, NULL);
 
     /* SPACE — boşluk karakteri */
-#ifdef BOARD_VARIANT_LCD128
-    s_pw_space_btn = mk_btn(ov, 117, BAR_Y, 40, BAR_H, "spc",
-#else
     s_pw_space_btn = mk_btn(ov, 187, BAR_Y, 110, BAR_H, "space",
-#endif
            lv_color_white(), [](lv_event_t* e){
         (void)e;
         if (s_pw_textarea) pw_append_char(' ');
@@ -2192,22 +2265,13 @@ static void show_pw_overlay(const char* ssid)
      *
      * Aşağıdaki block çakışmayı önlemek için space'i resize ediyor + yeni
      * geometri ile mode toggle butonunu yaratıyor. */
-#ifdef BOARD_VARIANT_LCD128
-    /* LCD: space zaten 40 px — resize gerekmez. */
-#else
     if (s_pw_space_btn) {
         lv_obj_set_width(s_pw_space_btn, 85);
     }
-#endif
     s_pw_mode_btn = lv_obj_create(ov);
     lv_obj_remove_style_all(s_pw_mode_btn);
-#ifdef BOARD_VARIANT_LCD128
-    lv_obj_set_size(s_pw_mode_btn, 30, BAR_H);
-    lv_obj_set_pos(s_pw_mode_btn, 160, BAR_Y);
-#else
     lv_obj_set_size(s_pw_mode_btn, 92, BAR_H);
     lv_obj_set_pos(s_pw_mode_btn, 278, BAR_Y);
-#endif
     lv_obj_set_style_bg_color(s_pw_mode_btn, lv_color_make(0x2C,0x2C,0x2E), 0);
     lv_obj_set_style_bg_opa(s_pw_mode_btn, LV_OPA_COVER, 0);
     lv_obj_set_style_radius(s_pw_mode_btn, 12, 0);
@@ -2226,13 +2290,8 @@ static void show_pw_overlay(const char* ssid)
     lv_obj_set_style_text_color(s_pw_mode_btn_lbl,
         lv_color_make(0x0A,0x84,0xFF), 0);
     lv_obj_set_style_text_font(s_pw_mode_btn_lbl, &lv_font_montserrat_16, 0);
-#ifdef BOARD_VARIANT_LCD128
-    lv_label_set_text(s_pw_mode_btn_lbl, LV_SYMBOL_KEYBOARD);
-    lv_obj_center(s_pw_mode_btn_lbl);
-#else
     lv_label_set_text(s_pw_mode_btn_lbl, "Keyboard");
     lv_obj_center(s_pw_mode_btn_lbl);
-#endif
     lv_obj_clear_flag(s_pw_mode_btn_lbl, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_flag(s_pw_mode_btn_lbl, LV_OBJ_FLAG_EVENT_BUBBLE);
 
@@ -2507,8 +2566,8 @@ static void br_bar_event_cb(lv_event_t* e)
 
 typedef struct {
     lv_obj_t* content;
-    lv_obj_t* rows[8];
-    lv_event_cb_t cbs[8];
+    lv_obj_t* rows[12];      /* 2026-12-07: 8 → 10; 2026-12-10: 12 (Bluetooth satırı) */
+    lv_event_cb_t cbs[12];
     int count;
     lv_obj_t* pressed_row;
     int16_t x0;
@@ -2816,16 +2875,8 @@ static void get_nvs_info(uint32_t* out_total, uint32_t* out_used)
 // Hard clip yok — Apple Watch gibi yumuşak geçiş.
 // ─────────────────────────────────────────────────────────────────────────────
 
-#ifdef BOARD_VARIANT_LCD128
-#define VIEW_HEADER_H  46
-#else
 #define VIEW_HEADER_H  74    // header bölgesinin piksel yüksekliği
-#endif
-#ifdef BOARD_VARIANT_LCD128
-#define VIEW_SCR_H     240
-#else
 #define VIEW_SCR_H     502   // ekran yüksekliği
-#endif
 
 static lv_obj_t* make_view(lv_obj_t* parent, lv_obj_t** out_content)
 {
@@ -2874,6 +2925,11 @@ static lv_obj_t* make_view(lv_obj_t* parent, lv_obj_t** out_content)
     lv_obj_set_style_width(sbox,    3,                LV_PART_SCROLLBAR);
     lv_obj_set_style_radius(sbox,   LV_RADIUS_CIRCLE, LV_PART_SCROLLBAR);
     lv_obj_set_style_pad_right(sbox, 0,               LV_PART_SCROLLBAR);
+#if NAR_KOMPOZITOR
+    /* 2026-12-07 kaydırma önbelleği: kaydırma boyunca içerik bir kez çizilip y ofsetiyle gönderilir (başlık bandı
+     * sabit). Uygunluk (tam ekran görünüm, üstte binen nesne yok) her kaydırma başında denetlenir. */
+    kompozitor_kaydirma_bagla(sbox, VIEW_HEADER_H);   /* 2026-12-07: gönderim ekran_tx üzerinden (takılma düzeldi) */
+#endif
 
     // İç panel — yüksekliği içeriğe göre otomatik büyür.
     // pad_top=VIEW_HEADER_H: ilk içerik başlangıçta header'ın tam altında başlar.
@@ -2885,7 +2941,12 @@ static lv_obj_t* make_view(lv_obj_t* parent, lv_obj_t** out_content)
     lv_obj_set_style_bg_opa(panel, LV_OPA_TRANSP, 0);
     lv_obj_set_style_pad_all(panel, 0, 0);
     lv_obj_set_style_pad_top(panel,    VIEW_HEADER_H, 0);  // içerik header altından başlar
+#ifdef DISP_CORNER_R
+    /* 2026-12-05: son satır alt köşe eğrisinin üstüne kaydırılabilsin */
+    lv_obj_set_style_pad_bottom(panel, DISP_CORNER_R + 8, 0);
+#else
     lv_obj_set_style_pad_bottom(panel, 48, 0);
+#endif
     lv_obj_set_style_border_width(panel, 0, 0);
     lv_obj_clear_flag(panel, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_flag(panel,   LV_OBJ_FLAG_CLICKABLE);
@@ -2935,16 +2996,8 @@ static void make_header(lv_obj_t* parent, const char* title, lv_event_cb_t back_
 
     lv_obj_t* hdr = lv_label_create(parent);
     lv_obj_set_style_text_color(hdr, lv_color_make(0x0A, 0x84, 0xFF), 0);
-#ifdef BOARD_VARIANT_LCD128
-    /* 240 yuvarlakta başlık+saat yan yana sığmıyor (chord ~148 px) —
-     * iki katman: saat üstte ortada (y=4, 14px), başlık altında (y=26).
-     * VIEW_HEADER_H=46: 4+14 | 26+16=42 → ikisi de header bandında. */
-    lv_obj_set_style_text_font(hdr, &lv_font_montserrat_16, 0);
-    lv_obj_align(hdr, LV_ALIGN_TOP_LEFT, 58, 26);
-#else
     lv_obj_set_style_text_font(hdr, &lv_font_montserrat_24, 0);
     lv_obj_align(hdr, LV_ALIGN_TOP_LEFT, 50, 26);
-#endif
 
     if (back_cb) {
         char buf[48];
@@ -2973,13 +3026,8 @@ static void make_header(lv_obj_t* parent, const char* title, lv_event_cb_t back_
     snprintf(tbuf, sizeof(tbuf), "%02d:%02d", ti.tm_hour, ti.tm_min);
     lv_obj_t* clk = lv_label_create(parent);
     lv_obj_set_style_text_color(clk, lv_color_white(), 0);
-#ifdef BOARD_VARIANT_LCD128
-    lv_obj_set_style_text_font(clk, &lv_font_montserrat_14, 0);
-    lv_obj_align(clk, LV_ALIGN_TOP_MID, 0, 4);
-#else
     lv_obj_set_style_text_font(clk, &lv_font_montserrat_24, 0);
     lv_obj_align(clk, LV_ALIGN_TOP_RIGHT, -50, 26);
-#endif
     lv_label_set_text(clk, tbuf);
 
     // Z-order: sbox(arka) → hdr_bg(maske) → hdr → clk(ön)
@@ -2996,16 +3044,14 @@ static lv_obj_t* make_row(lv_obj_t* parent, int32_t y, const char* text)
     lv_obj_set_style_bg_opa(row,        LV_OPA_COVER,  0);
     lv_obj_set_style_bg_grad_opa(row,   LV_OPA_TRANSP, 0);
     lv_obj_set_style_radius(row,        16,            0);
-    lv_obj_set_style_border_width(row,  1,             0);
+    /* 2026-12-07 (ui-hiz §3): #2C2C2E kenarlık #1C1C1E zeminde neredeyse görünmüyor ama her satırda ayrı yarıçap
+     * maskesi geçişi demek → kaldırıldı (görünüm aynı). */
+    lv_obj_set_style_border_width(row,  0,             0);
     lv_obj_set_style_border_color(row,  lv_color_make(0x2C, 0x2C, 0x2E), 0);
     lv_obj_set_style_outline_width(row, 0,             0);
     lv_obj_set_style_shadow_width(row,  0,             0);
     lv_obj_set_style_pad_all(row,       0,             0);
-#ifdef BOARD_VARIANT_LCD128
-    lv_obj_set_size(row, SETTINGS_SAFE_W, 52);
-#else
     lv_obj_set_size(row, SETTINGS_SAFE_W, 90);
-#endif
     lv_obj_set_pos(row, 0, y);
     lv_obj_clear_flag(row, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_flag(row, LV_OBJ_FLAG_EVENT_BUBBLE);
@@ -3013,22 +3059,14 @@ static lv_obj_t* make_row(lv_obj_t* parent, int32_t y, const char* text)
     if (text && text[0]) {
         lv_obj_t* lbl = lv_label_create(row);
         lv_obj_set_style_text_color(lbl, lv_color_white(), 0);
-#ifdef BOARD_VARIANT_LCD128
-        lv_obj_set_style_text_font(lbl, &lv_font_montserrat_16, 0);
-#else
         lv_obj_set_style_text_font(lbl, &lv_font_montserrat_24, 0);
-#endif
         /* DEFANS 1: long_mode CLIP (text wraparound olmasın). */
         lv_label_set_long_mode(lbl, LV_LABEL_LONG_CLIP);
         /* DEFANS 2: Explicit width — toggle 64 px sağda; label sol kenardan
          * 18 + 250 = sağ kenardan ~118 px = 386-118=268 → güvenli. Label
          * width AÇIKÇA set edilirse LVGL'in herhangi bir state geçişinde
          * width'i değiştirmesinin önüne geçmiş oluruz. */
-#ifdef BOARD_VARIANT_LCD128
-        lv_obj_set_width(lbl, 126);
-#else
         lv_obj_set_width(lbl, 250);
-#endif
         /* DEFANS 3: Tüm interactive state'lerde transform_scale=256,
          * translate=0 lock. Theme PRESSED'inin label'a sızdırdığı subtle
          * transform = label'in pozisyonunun anlık değişmesi → render
@@ -3041,11 +3079,7 @@ static lv_obj_t* make_row(lv_obj_t* parent, int32_t y, const char* text)
         lv_obj_set_style_transform_scale_y(lbl, 256, LV_STATE_PRESSED);
         lv_obj_set_style_translate_x(lbl, 0, LV_STATE_PRESSED);
         lv_obj_set_style_translate_y(lbl, 0, LV_STATE_PRESSED);
-#ifdef BOARD_VARIANT_LCD128
-        lv_obj_set_pos(lbl, 14, 16);   /* row 52 px, label ~20 px → dikey orta */
-#else
         lv_obj_set_pos(lbl, 18, 31);   /* Manuel pos: row 90 px, label ~28 px → y=31 (vertical center) */
-#endif
         lv_label_set_text(lbl, text);
         lv_obj_clear_flag(lbl, LV_OBJ_FLAG_CLICKABLE);
         lv_obj_clear_flag(lbl, LV_OBJ_FLAG_SCROLLABLE);
@@ -3066,17 +3100,10 @@ static lv_obj_t* make_nav_row(lv_obj_t* parent, int32_t y,
     lv_obj_t* row = make_row(parent, y, NULL);   // metinsiz kart
 
     // ── İkon (sadece symbol veya img_icon verilmişse) ────────────────────────
-#ifdef BOARD_VARIANT_LCD128
-    const int32_t ICON_D  = 26;
-    const int32_t ICON_X  = 8;
-    bool has_icon = (symbol != nullptr || img_icon != nullptr);
-    const int32_t TEXT_X  = has_icon ? (ICON_X + ICON_D + 8) : 10;
-#else
     const int32_t ICON_D  = 40;
     const int32_t ICON_X  = 16;
     bool has_icon = (symbol != nullptr || img_icon != nullptr);
     const int32_t TEXT_X  = has_icon ? (ICON_X + ICON_D + 12) : 18;  // 68 veya 18
-#endif
 
     if (has_icon) {
         lv_obj_t* circle = lv_obj_create(row);
@@ -3100,24 +3127,17 @@ static lv_obj_t* make_nav_row(lv_obj_t* parent, int32_t y,
              * (örn. 56px plane) daireye sığdırmak için scale'le. */
             int32_t native = (int32_t)img_icon->header.w;
             int32_t scale;
-#ifdef BOARD_VARIANT_LCD128
-            /* 26px daire: küçük ikon 1.0× (16→16px), büyük ikon hedef 26px
-             * (42px AMOLED hedefi 26px daireden taşıyordu — uçak ikonu). */
-            if (native <= 24) {
-                scale = 256;
-            } else {
-                int32_t target = 26;
-                scale = (target * 256) / native;
-            }
-#else
             if (native <= 24) {
                 scale = 320;                 /* küçük ikon: 1.25× */
             } else {
                 int32_t target = 42;         /* daire içi 42px — plane glyph etrafında native whitespace olduğu için biraz taşma OK */
                 scale = (target * 256) / native;
             }
-#endif
-            lv_image_set_scale(img, scale);
+            /* 2026-12-07 (akıcılık): sabit ölçek → bir kez önceden ölçeklenir; listede kaydırırken her karede
+             * dönüşüm yok (ui_prescale.h). Önbellek yoksa eski yol. */
+            const lv_image_dsc_t* pre = ui_prescaled_image(img_icon, scale);
+            if (pre) lv_image_set_src(img, pre);
+            else     lv_image_set_scale(img, scale);
             lv_obj_align(img, LV_ALIGN_CENTER, 0, 0);
             lv_obj_set_style_image_recolor(img, lv_color_white(), 0);
             lv_obj_set_style_image_recolor_opa(img, LV_OPA_COVER, 0);
@@ -3128,11 +3148,7 @@ static lv_obj_t* make_nav_row(lv_obj_t* parent, int32_t y,
             lv_obj_set_style_text_color(sym_lbl, lv_color_white(), 0);
             /* İkon/daire oranı iki varyantta aynı kalsın: AMOLED 24/40 ≈ 0.60,
              * LCD 16/26 ≈ 0.62 (24px font 26px daireden taşıyordu). */
-#ifdef BOARD_VARIANT_LCD128
-            lv_obj_set_style_text_font(sym_lbl, &lv_font_montserrat_16, 0);
-#else
             lv_obj_set_style_text_font(sym_lbl, &lv_font_montserrat_24, 0);
-#endif
             lv_obj_align(sym_lbl, LV_ALIGN_CENTER, 0, 0);
             lv_label_set_text(sym_lbl, symbol);
             lv_obj_clear_flag(sym_lbl, LV_OBJ_FLAG_CLICKABLE);
@@ -3143,21 +3159,13 @@ static lv_obj_t* make_nav_row(lv_obj_t* parent, int32_t y,
     // ── Menü metni ────────────────────────────────────────────────────────────
     lv_obj_t* lbl = lv_label_create(row);
     lv_obj_set_style_text_color(lbl, lv_color_white(), 0);
-#ifdef BOARD_VARIANT_LCD128
-    lv_obj_set_style_text_font(lbl, &lv_font_montserrat_16, 0);
-#else
     lv_obj_set_style_text_font(lbl, &lv_font_montserrat_24, 0);
-#endif
     // Row ~389px; chevron sağdan ~40px → kullanılabilir alan: 389-40 = 349px
     // İkon varsa TEXT_X=68 → 349-68 = 281px; yoksa TEXT_X=18 → 349-18 = 331px
     // long_mode → set_width sırası: LVGL 9.2 mode değişiminde label state'i
     // sıfırlar; width set edildikten sonra çağrılırsa çalışmaz (scroll-circular).
     lv_label_set_long_mode(lbl, LV_LABEL_LONG_DOT);
-#ifdef BOARD_VARIANT_LCD128
-    lv_obj_set_width(lbl, has_icon ? 132 : 164);
-#else
     lv_obj_set_width(lbl, has_icon ? 281 : 331);
-#endif
     lv_label_set_text(lbl, text);
     lv_obj_align(lbl, LV_ALIGN_LEFT_MID, TEXT_X, 0);
     lv_obj_clear_flag(lbl, LV_OBJ_FLAG_CLICKABLE);
@@ -3166,13 +3174,8 @@ static lv_obj_t* make_nav_row(lv_obj_t* parent, int32_t y,
     // ── Sağ ok (chevron) ──────────────────────────────────────────────────────
     lv_obj_t* chev = lv_label_create(row);
     lv_obj_set_style_text_color(chev, lv_color_make(0x8E, 0x8E, 0x93), 0);
-#ifdef BOARD_VARIANT_LCD128
-    lv_obj_set_style_text_font(chev, &lv_font_montserrat_16, 0);
-    lv_obj_align(chev, LV_ALIGN_RIGHT_MID, -8, 0);
-#else
     lv_obj_set_style_text_font(chev, &lv_font_montserrat_24, 0);
     lv_obj_align(chev, LV_ALIGN_RIGHT_MID, -16, 0);
-#endif
     lv_label_set_text(chev, LV_SYMBOL_RIGHT);
     lv_obj_clear_flag(chev, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_flag(chev, LV_OBJ_FLAG_EVENT_BUBBLE);
@@ -3213,14 +3216,9 @@ static inline void toggle_set_checked(lv_obj_t* outer, lv_obj_t* knob, bool on)
         on ? lv_color_make(0x30, 0xD1, 0x58)     /* iOS green */
            : lv_color_make(0x39, 0x39, 0x3B),    /* iOS off gray */
         0);
-#ifdef BOARD_VARIANT_LCD128
-    /* Knob 20px, outer 44px → On: x=44-2-20=22. */
-    lv_obj_set_x(knob, on ? 22 : 2);
-#else
     /* Knob 30px, outer 64px → kenardan 2px pad, slot 32px.
      * Off: x=2 (sola dayalı), On: x=32 (sağa dayalı). */
     lv_obj_set_x(knob, on ? 32 : 2);
-#endif
     /* Toggle'ı "CHECKED" state'ine sokmuyoruz — tema default'una
      * düşmesin diye. Durum bilgisi s_wifi_enabled'da tutuluyor. */
 }
@@ -3229,11 +3227,7 @@ static lv_obj_t* make_toggle_ex(lv_obj_t* parent, bool checked, lv_obj_t** out_k
 {
     lv_obj_t* sw = lv_obj_create(parent);
     lv_obj_remove_style_all(sw);
-#ifdef BOARD_VARIANT_LCD128
-    lv_obj_set_size(sw, 44, 24);
-#else
     lv_obj_set_size(sw, 64, 34);
-#endif
     lv_obj_set_style_bg_opa(sw, LV_OPA_COVER, 0);
     lv_obj_set_style_radius(sw, LV_RADIUS_CIRCLE, 0);
     lv_obj_set_style_border_width(sw, 0, 0);
@@ -3259,13 +3253,8 @@ static lv_obj_t* make_toggle_ex(lv_obj_t* parent, bool checked, lv_obj_t** out_k
 
     lv_obj_t* knob = lv_obj_create(sw);
     lv_obj_remove_style_all(knob);
-#ifdef BOARD_VARIANT_LCD128
-    lv_obj_set_size(knob, 20, 20);
-    lv_obj_set_y(knob, 2);
-#else
     lv_obj_set_size(knob, 30, 30);
     lv_obj_set_y(knob, 2);
-#endif
     lv_obj_set_style_bg_color(knob, lv_color_white(), 0);
     lv_obj_set_style_bg_opa(knob, LV_OPA_COVER, 0);
     lv_obj_set_style_radius(knob, LV_RADIUS_CIRCLE, 0);
@@ -3302,6 +3291,13 @@ static lv_obj_t* make_toggle(lv_obj_t* parent, bool checked)
 
 static void apm_apply_effect(bool on)
 {
+    /* 2026-12-10: "Bluetooth'u kapat" davranışı gerçekten Bluetooth'u kapatır (önceden yalnız düğmeydi) */
+    if (on) {
+        s_bt_was_on_pre_apm = ble_service_user_enabled();
+        if (s_airplane_pref_bt && s_bt_was_on_pre_apm) ble_service_set_user_enabled(false);
+    } else if (s_airplane_pref_bt && s_bt_was_on_pre_apm && !ble_service_user_enabled()) {
+        ble_service_set_user_enabled(true);
+    }
     if (on) {
         s_wifi_was_on_pre_apm = s_wifi_enabled;
         if (s_airplane_pref_wifi && s_wifi_enabled) {
@@ -3385,13 +3381,8 @@ static void build_main(lv_obj_t* screen)
     make_header(s_view_main, "Settings", NULL);  // geri oku yok
     make_sep(s_main_content, 0);
 
-#ifdef BOARD_VARIANT_LCD128
-    const int32_t Y0   = 8;
-    const int32_t STEP = 60;
-#else
     const int32_t Y0   = 8;
     const int32_t STEP = 98;
-#endif
     s_main_nav.count = 0;
     s_main_nav.content = s_main_content;
     s_main_nav.rows[s_main_nav.count] = make_nav_row(s_main_content, Y0,
@@ -3403,20 +3394,46 @@ static void build_main(lv_obj_t* screen)
     s_main_nav.rows[s_main_nav.count] = make_nav_row(s_main_content, Y0 + STEP * 2,
         "WiFi", LV_SYMBOL_WIFI, lv_color_make(0x0A, 0x84, 0xFF));
     s_main_nav.cbs[s_main_nav.count++] = go_network_cb;
+    /* 2026-12-10: Bluetooth (Wi-Fi'dan ayrı tercih) */
     s_main_nav.rows[s_main_nav.count] = make_nav_row(s_main_content, Y0 + STEP * 3,
+        "Bluetooth", LV_SYMBOL_BLUETOOTH, lv_color_make(0x0A, 0x84, 0xFF));
+    s_main_nav.cbs[s_main_nav.count++] = go_bt_cb;
+    s_main_nav.rows[s_main_nav.count] = make_nav_row(s_main_content, Y0 + STEP * 4,
         "Display & Brightness", nullptr, lv_color_make(0x30, 0xB0, 0xC7), &sun_icon_16);
     s_main_nav.cbs[s_main_nav.count++] = go_display_cb;
+    /* 2026-12-06: Apple "App View" — menü Petek ya da Liste */
+    s_main_nav.rows[s_main_nav.count] = make_nav_row(s_main_content, Y0 + STEP * 5,
+        "App View", LV_SYMBOL_LIST, lv_color_make(0x5E, 0x5C, 0xE6));
+    s_main_nav.cbs[s_main_nav.count++] = go_appview_cb;
+#ifdef SETTINGS_BATTERY
+    s_main_nav.rows[s_main_nav.count] = make_nav_row(s_main_content, Y0 + STEP * 6,
+        "Battery", LV_SYMBOL_BATTERY_FULL, lv_color_make(0x30, 0xD1, 0x58));
+    s_main_nav.cbs[s_main_nav.count++] = go_battery_cb;
+    const int32_t NTF_ROW = 7;
+#else
+    const int32_t NTF_ROW = 6;
+#endif
+    /* 2026-12-07: Apple Ayarlar > Notifications (gösterge, gizlilik, Silent / DND, uygulama başına izin) */
+    s_main_nav.rows[s_main_nav.count] = make_nav_row(s_main_content, Y0 + STEP * NTF_ROW,
+        "Notifications", nullptr, lv_color_make(0xFF, 0x3B, 0x30), &ni_bell);
+    s_main_nav.cbs[s_main_nav.count++] = go_notif_cb;
+    const int32_t LOC_ROW = NTF_ROW + 1;
+    /* 2026-12-07: Location (Wi-Fi oda bulma) — ayarlar ve yerler Location uygulamasında (APP_ID_LOCATION) */
+    s_main_nav.rows[s_main_nav.count] = make_nav_row(s_main_content, Y0 + STEP * LOC_ROW,
+        "Location", LV_SYMBOL_GPS, lv_color_make(0x0A, 0x84, 0xFF));
+    s_main_nav.cbs[s_main_nav.count++] = go_location_cb;
+    const int32_t PWR_ROW = LOC_ROW + 1;
     /* v1.1.1: Güç Rayları — AXP rail toggle'ları + Soft Power Off butonu.
      * Kırmızı bg (iOS red) ikon: power simgesi. Settings ana menüsünün en
      * altında, en görünür/dikkat çekici slot. */
-    s_main_nav.rows[s_main_nav.count] = make_nav_row(s_main_content, Y0 + STEP * 4,
+    s_main_nav.rows[s_main_nav.count] = make_nav_row(s_main_content, Y0 + STEP * PWR_ROW,
         "Power Rails", LV_SYMBOL_POWER, lv_color_make(0xFF, 0x3B, 0x30));
     s_main_nav.cbs[s_main_nav.count++] = go_power_cb;
     lv_obj_add_event_cb(s_main_content, nav_list_cb, LV_EVENT_PRESSED,    &s_main_nav);
     lv_obj_add_event_cb(s_main_content, nav_list_cb, LV_EVENT_PRESSING,   &s_main_nav);
     lv_obj_add_event_cb(s_main_content, nav_list_cb, LV_EVENT_RELEASED,   &s_main_nav);
     lv_obj_add_event_cb(s_main_content, nav_list_cb, LV_EVENT_PRESS_LOST, &s_main_nav);
-    set_content_height(s_main_content, Y0 + STEP * 4 + 90);
+    set_content_height(s_main_content, Y0 + STEP * PWR_ROW + 90);
 }
 
 // ALT EKRAN: General → About + Software Updates
@@ -3434,13 +3451,8 @@ static void build_general(lv_obj_t* screen)
     make_header(s_view_general, "General", go_main_cb);
     make_sep(s_general_content, 0);
 
-#ifdef BOARD_VARIANT_LCD128
-    const int32_t Y0   = 8;
-    const int32_t STEP = 60;    /* row 52 + 8 boşluk — ana listeyle aynı ritim */
-#else
     const int32_t Y0 = 8;
     const int32_t STEP = 108;
-#endif
     s_general_nav.count = 0;
     s_general_nav.content = s_general_content;
 
@@ -3476,11 +3488,7 @@ static void build_general(lv_obj_t* screen)
     lv_obj_add_event_cb(s_general_content, nav_list_cb, LV_EVENT_PRESSING,   &s_general_nav);
     lv_obj_add_event_cb(s_general_content, nav_list_cb, LV_EVENT_RELEASED,   &s_general_nav);
     lv_obj_add_event_cb(s_general_content, nav_list_cb, LV_EVENT_PRESS_LOST, &s_general_nav);
-#ifdef BOARD_VARIANT_LCD128
-    set_content_height(s_general_content, Y0 + STEP * 4 + 60);   /* 4 row, LCD alt payı */
-#else
     set_content_height(s_general_content, Y0 + STEP * 4 + 90);   /* v1.2.3: 4 row */
-#endif
 }
 
 // ─── Apple Watch tarzı düz bilgi satırı ──────────────────────────────────────
@@ -3489,22 +3497,11 @@ static void build_general(lv_obj_t* screen)
 static int32_t make_about_row(lv_obj_t* parent, int32_t y,
                                const char* label, const char* value)
 {
-#ifdef BOARD_VARIANT_LCD128
-    /* Session 38: 240 yuvarlak ekran — panel 204 px geniş. Eski değerler
-     * (LEFT 20, W 370, font 24) AMOLED içindi; "Corezzle Smart Watch" gibi
-     * değerler sağdan kırpılıyordu (tw=271 > 204). */
-    const int32_t LEFT  = 14;
-    const int32_t W     = 176;
-    const lv_font_t* F  = &lv_font_montserrat_16;
-    const int32_t GAP_LV = 2;
-    const int32_t GAP_ROW = 12;
-#else
     const int32_t LEFT  = 20;
     const int32_t W     = 370;
     const lv_font_t* F  = &lv_font_montserrat_24;
     const int32_t GAP_LV = 6;   // label -> value
     const int32_t GAP_ROW = 18; // block spacing
-#endif
 
     // Başlık — long_mode set'i width'ten ÖNCE; aksi halde değer string'i
     // bir satıra sığmazsa LVGL default SCROLL_CIRCULAR'a düşer (wraparound).
@@ -3631,7 +3628,7 @@ static void build_about(lv_obj_t* screen)
     }
 
     int32_t y = 10;
-    y = make_about_row(s_about_content, y, "Ad",               "Corezzle Smart Watch");
+    y = make_about_row(s_about_content, y, "Ad",               "Smart Watch");
     y = make_about_row(s_about_content, y, "Software Version", OS_VERSION_STR);
     y = make_about_row(s_about_content, y, "Model Name",       "NAR-ESP32S3");
     y = make_about_row(s_about_content, y, "Capacity",         capacity_buf);
@@ -3656,21 +3653,6 @@ static int32_t make_storage_row(lv_obj_t* parent, int32_t y,
                                  lv_color_t icon_color,
                                  uint32_t used, uint32_t total)
 {
-#ifdef BOARD_VARIANT_LCD128
-    /* Session 38: 240 yuvarlak — panel 204 px. Eski değerler AMOLED içindi:
-     * yüzde etiketi x=359'a düşüyordu (EKRAN DIŞI, hiç görünmüyordu) ve
-     * ad/boyut yazıları sağdan kırpılıyordu. */
-    const int32_t LEFT     = 8;
-    const int32_t ICON_SZ  = 30;
-    const int32_t LABEL_X  = LEFT + ICON_SZ + 8;
-    const int32_t ROW_H    = 48;
-    const int32_t RIGHT_X  = 196;
-    const lv_font_t* F_NAME = &lv_font_montserrat_14;
-    const lv_font_t* F_SIZE = &lv_font_montserrat_12;
-    const lv_font_t* F_PCT  = &lv_font_montserrat_14;
-    const int32_t NAME_DY  = 8;
-    const int32_t SIZE_DY  = 26;
-#else
     const int32_t LEFT     = 16;
     const int32_t ICON_SZ  = 44;
     const int32_t LABEL_X  = LEFT + ICON_SZ + 14;
@@ -3681,7 +3663,6 @@ static int32_t make_storage_row(lv_obj_t* parent, int32_t y,
     const lv_font_t* F_PCT  = &lv_font_montserrat_22;
     const int32_t NAME_DY  = 12;
     const int32_t SIZE_DY  = 40;
-#endif
 
     /* Icon kutusu — renkli yuvarlak köşeli kare (iOS tarzı app icon mimic) */
     lv_obj_t* icon_bg = lv_obj_create(parent);
@@ -4133,14 +4114,8 @@ static void build_software_update(lv_obj_t* screen)
      * Parent: sbox (panel değil) — yukarıda açıklanan auto-size sorunu için. */
     s_swu_button = lv_obj_create(sbox ? sbox : s_swupdate_content);
     lv_obj_remove_style_all(s_swu_button);
-#ifdef BOARD_VARIANT_LCD128
-    /* Session 38: 320x60 buton 240 ekranda iki yandan taşıyordu (x=-40). */
-    lv_obj_set_size(s_swu_button, 168, 42);
-    lv_obj_align(s_swu_button, LV_ALIGN_BOTTOM_MID, 0, -18);
-#else
     lv_obj_set_size(s_swu_button, 320, 60);
     lv_obj_align(s_swu_button, LV_ALIGN_BOTTOM_MID, 0, -40);
-#endif
     lv_obj_set_style_bg_color(s_swu_button, lv_color_make(0xFF, 0x9E, 0x3A), 0);
     lv_obj_set_style_bg_opa(s_swu_button, LV_OPA_COVER, 0);
     lv_obj_set_style_radius(s_swu_button, LV_RADIUS_CIRCLE, 0);
@@ -4161,11 +4136,7 @@ static void build_software_update(lv_obj_t* screen)
 
     s_swu_button_lbl = lv_label_create(s_swu_button);
     lv_obj_set_style_text_color(s_swu_button_lbl, lv_color_black(), 0);
-#ifdef BOARD_VARIANT_LCD128
-    lv_obj_set_style_text_font(s_swu_button_lbl, &lv_font_montserrat_14, 0);
-#else
     lv_obj_set_style_text_font(s_swu_button_lbl, &lv_font_montserrat_22, 0);
-#endif
     lv_label_set_text(s_swu_button_lbl, "Download and Install");
     lv_obj_center(s_swu_button_lbl);
     /* Label EVENT_BUBBLE — alarm_app.cpp:483 pattern. Label tıklanınca
@@ -4226,16 +4197,8 @@ static void build_network(lv_obj_t* screen)
      * kurulunca wifi_list_update() doldurur ve gösterir. */
     s_connected_row = lv_obj_create(s_network_content);
     lv_obj_remove_style_all(s_connected_row);
-#ifdef BOARD_VARIANT_LCD128
-    lv_obj_set_size(s_connected_row, SETTINGS_SAFE_W, 48);
-#else
     lv_obj_set_size(s_connected_row, SETTINGS_SAFE_W, 68);
-#endif
-#ifdef BOARD_VARIANT_LCD128
-    lv_obj_set_pos(s_connected_row, 0, 72);
-#else
     lv_obj_set_pos(s_connected_row, 0, 90);
-#endif
     lv_obj_set_style_bg_color(s_connected_row, lv_color_make(0x1C,0x1C,0x1E), 0);
     lv_obj_set_style_bg_opa(s_connected_row, LV_OPA_COVER, 0);
     lv_obj_set_style_radius(s_connected_row, 12, 0);
@@ -4249,19 +4212,10 @@ static void build_network(lv_obj_t* screen)
     s_wifi_section_lbl = lv_label_create(s_network_content);
     lv_obj_set_style_text_color(s_wifi_section_lbl,
                                 lv_color_make(0x8E, 0x8E, 0x93), 0);
-    #ifdef BOARD_VARIANT_LCD128
-lv_obj_set_style_text_font(s_wifi_section_lbl,
-                               &lv_font_montserrat_12, 0);
-#else
 lv_obj_set_style_text_font(s_wifi_section_lbl,
                                &lv_font_montserrat_16, 0);
-#endif
     lv_obj_set_style_text_letter_space(s_wifi_section_lbl, 2, 0);
-#ifdef BOARD_VARIANT_LCD128
-    lv_obj_set_pos(s_wifi_section_lbl, 24, 72);
-#else
     lv_obj_set_pos(s_wifi_section_lbl, 20, 110);
-#endif
     lv_label_set_text(s_wifi_section_lbl, "NETWORKS");
 
     /* ── AP listesi container (non-scrollable, LV_SIZE_CONTENT) ────────── */
@@ -4269,11 +4223,7 @@ lv_obj_set_style_text_font(s_wifi_section_lbl,
     lv_obj_remove_style_all(s_wifi_list);
     lv_obj_set_width(s_wifi_list, SETTINGS_SAFE_W);
     lv_obj_set_height(s_wifi_list, LV_SIZE_CONTENT);
-#ifdef BOARD_VARIANT_LCD128
-    lv_obj_set_pos(s_wifi_list, 0, 92);
-#else
     lv_obj_set_pos(s_wifi_list, 0, 132);
-#endif
     lv_obj_set_style_bg_opa(s_wifi_list, LV_OPA_TRANSP, 0);
     lv_obj_set_style_pad_all(s_wifi_list, 0, 0);
     lv_obj_set_style_border_width(s_wifi_list, 0, 0);
@@ -4409,7 +4359,28 @@ static void build_display(lv_obj_t* screen)
     if (s_brightness < BR_MIN) s_brightness = BR_MIN;
     brightness_update_visual(s_brightness);
 
-    set_content_height(s_display_content, BAR_Y + BAR_H + 20);
+#ifndef NAR_DONDURME_AYARI
+#define NAR_DONDURME_AYARI 0   /* 2026-12-08 akşam: parlaklık ayarlanırken yanlışlıkla açıldı, çevrik yönde parazit → kapalı */
+#endif
+#if NAR_DONDURME_AYARI
+    /* 2026-12-08 kullanıcı: "ekranı 180° döndürmek için ayarlardan bir özellik" (Apple: Orientation — saati öbür
+     * bileğe / tuşlar öbür yana). Ekran yongada çevrilir, dokunmatik de; seçim NVS'te kalır. */
+    {
+        const int32_t y_rot = BAR_Y + BAR_H + 28;
+        lv_obj_t* row = make_row(s_display_content, y_rot, "Rotate Screen");
+        lv_obj_add_flag(row, LV_OBJ_FLAG_CLICKABLE);
+        s_rot_switch = make_toggle_ex(row, co5300_yon_cevrik(), &s_rot_knob);
+        lv_obj_align(s_rot_switch, LV_ALIGN_RIGHT_MID, -14, 0);
+        lv_obj_add_event_cb(row, [](lv_event_t*) {
+            const bool yeni = !co5300_yon_cevrik();
+            co5300_yon_cevir(yeni);
+            nvs_handle_t h;
+            if (nvs_open("disp", NVS_READWRITE, &h) == ESP_OK) { nvs_set_u8(h, "cevrik", yeni ? 1 : 0); nvs_commit(h); nvs_close(h); }
+            if (s_rot_switch && s_rot_knob) { toggle_set_checked(s_rot_switch, s_rot_knob, yeni); lv_obj_invalidate(s_rot_switch); }
+        }, LV_EVENT_CLICKED, NULL);
+        set_content_height(s_display_content, y_rot + 90 + 20);
+    }
+#endif
 }
 
 // ALT EKRAN: Uçak Modu — master toggle + Wi-Fi/Bluetooth davranış toggle'ları
@@ -4440,23 +4411,17 @@ static void build_airplane(lv_obj_t* screen)
     /* ── "UÇAK MODU DAVRANIŞI" bölüm başlığı ──────────────────────────── */
     lv_obj_t* sect = lv_label_create(s_airplane_content);
     lv_obj_set_style_text_color(sect, lv_color_make(0x8E, 0x8E, 0x93), 0);
-#ifdef BOARD_VARIANT_LCD128
-    /* Session 38: font 16 + letter_space ile başlık 255 px sürüyordu (panel
-     * 204). Küçük font + kısa metin — anlam aynı, satır sığıyor. */
-    lv_obj_set_style_text_font(sect,  &lv_font_montserrat_12, 0);
-    lv_obj_set_style_text_letter_space(sect, 1, 0);
-    lv_obj_set_pos(sect, 14, 8 + 90 + 16);
-    lv_label_set_text(sect, "AIRPLANE MODE");
-#else
     lv_obj_set_style_text_font(sect,  &lv_font_montserrat_16, 0);
     lv_obj_set_style_text_letter_space(sect, 1, 0);
     lv_obj_set_pos(sect, 18, 8 + 90 + 16);
-    lv_label_set_text(sect, "AIRPLANE MODE BEHAVIOR");
-#endif
+    /* 2026-12-10 kullanıcı: "airplane modda Wi-Fi ve BLE neden açık duruyor, kapalı bile olsa mantık nedir". Bu düğmeler
+     * radyoların ŞU ANKİ durumunu değil, "Uçak Modu açılınca neyi kapatsın" seçimini gösterir (Apple Watch: Airplane Mode
+     * Behavior). Etiket bunu açıkça söylesin. */
+    lv_label_set_text(sect, "WHEN AIRPLANE MODE IS ON");
 
     /* ── Wi-Fi davranış satırı ─────────────────────────────────────────── */
     int32_t y_wifi = 8 + 90 + 16 + 28;
-    lv_obj_t* wifi_row = make_row(s_airplane_content, y_wifi, "Wi-Fi");
+    lv_obj_t* wifi_row = make_row(s_airplane_content, y_wifi, "Turn off Wi-Fi");
     lv_obj_add_flag(wifi_row, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_set_style_bg_color(wifi_row, lv_color_make(0x1C, 0x1C, 0x1E),
                               LV_STATE_PRESSED);
@@ -4474,7 +4439,7 @@ static void build_airplane(lv_obj_t* screen)
 
     /* ── Bluetooth davranış satırı ─────────────────────────────────────── */
     int32_t y_bt = y_wifi + 98;
-    lv_obj_t* bt_row = make_row(s_airplane_content, y_bt, "Bluetooth");
+    lv_obj_t* bt_row = make_row(s_airplane_content, y_bt, "Turn off Bluetooth");
     lv_obj_add_flag(bt_row, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_set_style_bg_color(bt_row, lv_color_make(0x1C, 0x1C, 0x1E),
                               LV_STATE_PRESSED);
@@ -4490,7 +4455,16 @@ static void build_airplane(lv_obj_t* screen)
     lv_obj_align(s_apm_bt_switch, LV_ALIGN_RIGHT_MID, -14, 0);
     lv_obj_add_event_cb(bt_row, apm_bt_row_cb, LV_EVENT_CLICKED, NULL);
 
-    set_content_height(s_airplane_content, y_bt + 90 + 20);
+    {   /* açıklama: düğmeler seçim, durum değil */
+        lv_obj_t* n = lv_label_create(s_airplane_content);
+        lv_obj_set_style_text_color(n, lv_color_make(0x8E, 0x8E, 0x93), 0);
+        lv_obj_set_style_text_font(n, &lv_font_montserrat_16, 0);
+        lv_label_set_long_mode(n, LV_LABEL_LONG_WRAP);
+        lv_obj_set_width(n, SETTINGS_SAFE_W - 36);
+        lv_obj_set_pos(n, 18, y_bt + 90 + 14);
+        lv_label_set_text(n, "These choose what Airplane Mode turns off. Current Wi-Fi and Bluetooth state is in Settings > WiFi and Bluetooth.");
+    }
+    set_content_height(s_airplane_content, y_bt + 90 + 120);
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -5177,20 +5151,9 @@ static void make_rail_toggle_row(lv_obj_t* parent, int32_t y, const char* text,
     lv_obj_t* lbl = lv_label_create(row);
     lv_obj_set_style_text_color(lbl, lv_color_white(), 0);
     lv_label_set_long_mode(lbl, LV_LABEL_LONG_CLIP);
-#ifdef BOARD_VARIANT_LCD128
-    /* Session 38: font 22 + 290 px genişlik AMOLED içindi; 204 px'lik panelde
-     * "DCDC2 (0.9V Display)" (tw=236) toggle'ın altına giriyordu. Etiket
-     * toggle'ın soluna sığacak kadar (130 px) ve küçük fontla. */
-    /* Toggle 44 px ve sağdan 14 px içeride → etiket için 204-58-12 = 134 px
-     * kalıyor. Font 14'te "DCDC2 (0.9V Display)" 153 px sürüp kırpılıyordu. */
-    lv_obj_set_style_text_font(lbl, &lv_font_montserrat_12, 0);
-    lv_obj_set_width(lbl, 134);
-    lv_obj_align(lbl, LV_ALIGN_LEFT_MID, 10, 0);
-#else
     lv_obj_set_style_text_font(lbl, &lv_font_montserrat_22, 0);
     lv_obj_set_width(lbl, 290);
     lv_obj_align(lbl, LV_ALIGN_LEFT_MID, 18, 0);
-#endif
     lv_label_set_text(lbl, text);
     lv_obj_clear_flag(lbl, LV_OBJ_FLAG_CLICKABLE);
 
@@ -5220,19 +5183,343 @@ static void make_rail_toggle_row(lv_obj_t* parent, int32_t y, const char* text,
  * ile işaretli, kullanıcı test ile keşfeder.
  *
  * Sıra: ALDO grubu önce (1-4), sonra DCDC grubu (2-4), sonra BLDO (1-2). */
+#ifdef SETTINGS_BATTERY
+/* ALT EKRAN: Battery → pil profili (2026-12-05). Dört satır; seçilen yeşil tikli. Tahmini gün modelden
+ * (battery_profile.cpp, ÖLÇÜLMEDİ): 300 mAh, günde 100 bakış + 60 bildirim. */
+static nav_list_state_t s_bat_nav = {};
+
+static void bat_refresh(void)
+{
+    bat_profile_t cur = battery_profile_get();
+    for (int i = 0; i < BP_COUNT; i++)
+        if (s_bat_check[i]) {
+            if (i == (int)cur) lv_obj_clear_flag(s_bat_check[i], LV_OBJ_FLAG_HIDDEN);
+            else               lv_obj_add_flag(s_bat_check[i], LV_OBJ_FLAG_HIDDEN);
+        }
+}
+static void bat_days_update(void);
+static void bat_pick(int i) { battery_profile_set((bat_profile_t)i); bat_refresh(); bat_days_update(); }
+static void bat_days_update(void)
+{
+    for (int i = 0; i < BP_COUNT; i++) {
+        if (!s_bat_days[i]) continue;
+        char d[64];
+        snprintf(d, sizeof d, "~%.1f days  \xC2\xB7  %s", (double)battery_profile_full_days((bat_profile_t)i),
+                 battery_profile_cfg((bat_profile_t)i)->desc);
+        lv_label_set_text(s_bat_days[i], d);
+    }
+    if (s_tap_val) lv_label_set_text(s_tap_val, power_service_tap_wake() ? "On" : "Off");
+    if (s_to_val) {
+        char v[24];
+        const uint16_t s = battery_profile_timeout_s();
+        if (s) snprintf(v, sizeof v, "%u s", (unsigned)s);
+        else   snprintf(v, sizeof v, "Auto");
+        lv_label_set_text(s_to_val, v);
+    }
+    if (s_to_sub) {
+        char d[64];
+        snprintf(d, sizeof d, "Screen on %u s  \xC2\xB7  ~%.1f days", (unsigned)(battery_profile_effective_off_ms() / 1000),
+                 (double)battery_profile_full_days(battery_profile_get()));
+        lv_label_set_text(s_to_sub, d);
+    }
+}
+/* Auto → 5 → 10 → 15 → 30 → 60 sn → Auto */
+static void timeout_cycle(void)
+{
+    static const uint16_t k[] = {0, 5, 10, 15, 30, 60};
+    const uint16_t cur = battery_profile_timeout_s();
+    size_t i = 0;
+    for (; i < sizeof k / sizeof k[0]; i++) if (k[i] == cur) break;
+    i = (i + 1) % (sizeof k / sizeof k[0]);
+    battery_profile_set_timeout_s(k[i]);
+    bat_days_update();
+}
+static void tap_wake_toggle(void) { power_service_set_tap_wake(!power_service_tap_wake()); bat_days_update(); }
+
+/* 2026-12-05: pil satırı eskiden yalnız sayfa kurulurken okunuyordu; Ayarlar arka planda canlı kaldığı için saatlerce
+ * eski değeri gösterdi (sayfa %100 / 4,17 V, kontrol merkezi %98). Artık görünürken 3 sn'de bir okunur. Gerilim
+ * 10 mV'a yuvarlanır (eskiden kesiliyordu: 4179 → 4,17). */
+static void bat_status_update(void)
+{
+    if (!s_bat_status) return;
+    char b[56] = "";
+    axp2101_bat_status_t st;
+    if (axp2101_get_bat_status(&st) == ESP_OK) {
+        unsigned cv = (st.voltage_mv + 5) / 10;   /* santivolt */
+        snprintf(b, sizeof b, "%%%u  \xC2\xB7  %u,%02u V%s", st.percent, cv / 100, cv % 100,
+                 st.charge_state == AXP_CHARGE_CHARGING ? "  \xC2\xB7  Charging" : "");
+    }
+    lv_label_set_text(s_bat_status, b);
+}
+static void bat_timer_cb(lv_timer_t*)
+{
+    if (s_view_battery && !lv_obj_has_flag(s_view_battery, LV_OBJ_FLAG_HIDDEN)) bat_status_update();
+}
+
+static void build_battery(lv_obj_t* screen)
+{
+    s_view_battery = make_view(screen, &s_battery_content);
+    make_header(s_view_battery, "Battery", go_main_cb);
+    make_sep(s_battery_content, 0);
+
+    /* Anlık pil durumu (görünürken 3 sn'de bir yenilenir) */
+    {
+        lv_obj_t* l = lv_label_create(s_battery_content);
+        lv_obj_set_style_text_font(l, &notif_font_16, 0);
+        lv_obj_set_style_text_color(l, lv_color_make(0x8E, 0x8E, 0x93), 0);
+        lv_obj_set_pos(l, 18, 14);
+        s_bat_status = l;
+        bat_status_update();
+        if (!s_bat_timer) s_bat_timer = lv_timer_create(bat_timer_cb, 3000, NULL);
+    }
+
+    const int32_t Y0 = 48, STEP = 102;
+    s_bat_nav.count = 0;
+    s_bat_nav.content = s_battery_content;
+    static const lv_event_cb_t picks[BP_COUNT] = {
+        [](lv_event_t*) { bat_pick(0); }, [](lv_event_t*) { bat_pick(1); },
+        [](lv_event_t*) { bat_pick(2); }, [](lv_event_t*) { bat_pick(3); },
+    };
+    for (int i = 0; i < BP_COUNT; i++) {
+        const bat_profile_cfg_t* c = battery_profile_cfg((bat_profile_t)i);
+        lv_obj_t* row = make_row(s_battery_content, Y0 + STEP * i, NULL);
+
+        lv_obj_t* n = lv_label_create(row);
+        lv_obj_set_style_text_font(n, &lv_font_montserrat_24, 0);
+        lv_obj_set_style_text_color(n, lv_color_white(), 0);
+        lv_label_set_text(n, c->name);
+        lv_obj_set_pos(n, 18, 14);
+        lv_obj_add_flag(n, LV_OBJ_FLAG_EVENT_BUBBLE);
+
+        lv_obj_t* dl = lv_label_create(row);
+        s_bat_days[i] = dl;
+        lv_obj_set_style_text_font(dl, &notif_font_16, 0);
+        lv_obj_set_style_text_color(dl, lv_color_make(0xAE, 0xAE, 0xB2), 0);
+        lv_label_set_long_mode(dl, LV_LABEL_LONG_DOT);
+        lv_obj_set_width(dl, SETTINGS_SAFE_W - 80);
+        lv_obj_set_pos(dl, 18, 54);
+        lv_obj_add_flag(dl, LV_OBJ_FLAG_EVENT_BUBBLE);
+
+        lv_obj_t* ck = lv_label_create(row);
+        lv_obj_set_style_text_font(ck, &lv_font_montserrat_28, 0);
+        lv_obj_set_style_text_color(ck, lv_color_make(0x30, 0xD1, 0x58), 0);
+        lv_label_set_text(ck, LV_SYMBOL_OK);
+        lv_obj_align(ck, LV_ALIGN_RIGHT_MID, -22, 0);
+        lv_obj_add_flag(ck, LV_OBJ_FLAG_EVENT_BUBBLE);
+        s_bat_check[i] = ck;
+
+        s_bat_nav.rows[s_bat_nav.count] = row;
+        s_bat_nav.cbs[s_bat_nav.count++] = picks[i];
+    }
+
+    /* 2026-12-07 (kullanıcı): Tap to Wake — profilden bağımsız; açıkken ekran kapalıyken de dokununca uyanır (~0,5 mA) */
+    {
+        lv_obj_t* row = make_row(s_battery_content, Y0 + STEP * BP_COUNT, NULL);
+        lv_obj_t* n = lv_label_create(row);
+        lv_obj_set_style_text_font(n, &lv_font_montserrat_24, 0);
+        lv_obj_set_style_text_color(n, lv_color_white(), 0);
+        lv_label_set_text(n, "Tap to Wake");
+        lv_obj_set_pos(n, 18, 14);
+        lv_obj_add_flag(n, LV_OBJ_FLAG_EVENT_BUBBLE);
+        lv_obj_t* dl = lv_label_create(row);
+        lv_obj_set_style_text_font(dl, &notif_font_16, 0);
+        lv_obj_set_style_text_color(dl, lv_color_make(0xAE, 0xAE, 0xB2), 0);
+        lv_label_set_text(dl, "Wake by touching the screen (~0.5 mA)");
+        lv_obj_set_pos(dl, 18, 54);
+        lv_obj_add_flag(dl, LV_OBJ_FLAG_EVENT_BUBBLE);
+        s_tap_val = lv_label_create(row);
+        lv_obj_set_style_text_font(s_tap_val, &lv_font_montserrat_24, 0);
+        lv_obj_set_style_text_color(s_tap_val, lv_color_make(0x30, 0xD1, 0x58), 0);
+        lv_obj_align(s_tap_val, LV_ALIGN_RIGHT_MID, -22, 0);
+        lv_obj_add_flag(s_tap_val, LV_OBJ_FLAG_EVENT_BUBBLE);
+        s_bat_nav.rows[s_bat_nav.count] = row;
+        s_bat_nav.cbs[s_bat_nav.count++] = [](lv_event_t*) { tap_wake_toggle(); };
+    }
+    /* 2026-12-08 (kullanıcı): Screen Timeout — ekranın açık kalma süresi; dokundukça Auto/5/10/15/30/60 sn.
+     * Gün tahminleri (yukarıdaki profiller ve alt satır) seçimle birlikte modelden yeniden hesaplanır. */
+    {
+        lv_obj_t* row = make_row(s_battery_content, Y0 + STEP * (BP_COUNT + 1), NULL);
+        lv_obj_t* n = lv_label_create(row);
+        lv_obj_set_style_text_font(n, &lv_font_montserrat_24, 0);
+        lv_obj_set_style_text_color(n, lv_color_white(), 0);
+        lv_label_set_text(n, "Screen Timeout");
+        lv_obj_set_pos(n, 18, 14);
+        lv_obj_add_flag(n, LV_OBJ_FLAG_EVENT_BUBBLE);
+        s_to_sub = lv_label_create(row);
+        lv_obj_set_style_text_font(s_to_sub, &notif_font_16, 0);
+        lv_obj_set_style_text_color(s_to_sub, lv_color_make(0xAE, 0xAE, 0xB2), 0);
+        lv_label_set_long_mode(s_to_sub, LV_LABEL_LONG_DOT);
+        lv_obj_set_width(s_to_sub, SETTINGS_SAFE_W - 110);
+        lv_obj_set_pos(s_to_sub, 18, 54);
+        lv_obj_add_flag(s_to_sub, LV_OBJ_FLAG_EVENT_BUBBLE);
+        s_to_val = lv_label_create(row);
+        lv_obj_set_style_text_font(s_to_val, &lv_font_montserrat_24, 0);
+        lv_obj_set_style_text_color(s_to_val, lv_color_make(0x30, 0xD1, 0x58), 0);
+        lv_obj_align(s_to_val, LV_ALIGN_RIGHT_MID, -22, 0);
+        lv_obj_add_flag(s_to_val, LV_OBJ_FLAG_EVENT_BUBBLE);
+        s_bat_nav.rows[s_bat_nav.count] = row;
+        s_bat_nav.cbs[s_bat_nav.count++] = [](lv_event_t*) { timeout_cycle(); };
+    }
+    bat_days_update();
+
+    lv_obj_t* note = lv_label_create(s_battery_content);
+    lv_obj_set_style_text_font(note, &notif_font_16, 0);
+    lv_obj_set_style_text_color(note, lv_color_make(0x6E, 0x6E, 0x73), 0);
+    lv_label_set_long_mode(note, LV_LABEL_LONG_WRAP);
+    lv_obj_set_width(note, SETTINGS_SAFE_W - 36);
+    lv_label_set_text(note, "Estimates from battery test 9 (300 mAh); updated after each test. "
+                            "Choosing a profile also sets brightness (day 200, night max 60).");
+    lv_obj_set_pos(note, 18, Y0 + STEP * (BP_COUNT + 2) + 6);
+
+    lv_obj_add_event_cb(s_battery_content, nav_list_cb, LV_EVENT_PRESSED,    &s_bat_nav);
+    lv_obj_add_event_cb(s_battery_content, nav_list_cb, LV_EVENT_PRESSING,   &s_bat_nav);
+    lv_obj_add_event_cb(s_battery_content, nav_list_cb, LV_EVENT_RELEASED,   &s_bat_nav);
+    lv_obj_add_event_cb(s_battery_content, nav_list_cb, LV_EVENT_PRESS_LOST, &s_bat_nav);
+    bat_refresh();
+}
+#endif
+
+/* ─── App View (2026-12-06): Apple Ayarlar > App View; Petek (Grid) / Liste (List) ─────────────────────
+ * Seçim NVS "launcher"/"mode" (0 petek, 1 liste); menü bir sonraki açılışta (on_resume) uygular. */
+static nav_list_state_t s_appview_nav = {};
+static int appview_get(void)
+{
+    nvs_handle_t h; uint8_t v = 0;
+    if (nvs_open("launcher", NVS_READONLY, &h) == ESP_OK) { nvs_get_u8(h, "mode", &v); nvs_close(h); }
+    return v == 1 ? 1 : 0;
+}
+static void appview_refresh(void)
+{
+    const int m = appview_get();
+    for (int i = 0; i < 2; i++) if (s_appview_check[i]) {
+        if (i == m) lv_obj_clear_flag(s_appview_check[i], LV_OBJ_FLAG_HIDDEN);
+        else        lv_obj_add_flag(s_appview_check[i], LV_OBJ_FLAG_HIDDEN);
+    }
+}
+static void appview_pick(int m)
+{
+    nvs_handle_t h;
+    if (nvs_open("launcher", NVS_READWRITE, &h) == ESP_OK) { nvs_set_u8(h, "mode", (uint8_t)m); nvs_commit(h); nvs_close(h); }
+    appview_refresh();
+}
+/* önizleme: petek = altıgen dizilmiş renkli noktalar, liste = nokta + çizgi satırları */
+static void appview_preview_draw(lv_event_t* e)
+{
+    lv_obj_t* o = (lv_obj_t*)lv_event_get_target(e);
+    const bool list = (bool)(uintptr_t)lv_event_get_user_data(e);
+    lv_layer_t* L = lv_event_get_layer(e);
+    lv_area_t co; lv_obj_get_coords(o, &co);
+    static const uint32_t cols[7] = {0xFF2D55, 0xFF9F0A, 0x30D158, 0x0A84FF, 0xBF5AF2, 0x64D2FF, 0xFFD60A};
+    lv_draw_rect_dsc_t d; lv_draw_rect_dsc_init(&d);
+    d.bg_opa = LV_OPA_COVER; d.radius = LV_RADIUS_CIRCLE;
+    if (!list) {
+        static const int8_t P[7][2] = {{0, 0}, {14, 0}, {-14, 0}, {7, -12}, {-7, -12}, {7, 12}, {-7, 12}};
+        const int cx = (co.x1 + co.x2) / 2, cy = (co.y1 + co.y2) / 2;
+        for (int i = 0; i < 7; i++) {
+            d.bg_color = lv_color_hex(cols[i]);
+            lv_area_t a = {cx + P[i][0] - 6, cy + P[i][1] - 6, cx + P[i][0] + 5, cy + P[i][1] + 5};
+            lv_draw_rect(L, &d, &a);
+        }
+    } else {
+        for (int i = 0; i < 3; i++) {
+            const int y = co.y1 + 10 + i * 16;
+            d.bg_color = lv_color_hex(cols[i]); d.radius = LV_RADIUS_CIRCLE;
+            lv_area_t a = {co.x1 + 6, y, co.x1 + 17, y + 11};
+            lv_draw_rect(L, &d, &a);
+            lv_draw_rect_dsc_t b; lv_draw_rect_dsc_init(&b);
+            b.bg_opa = LV_OPA_COVER; b.bg_color = lv_color_hex(0x8E8E93); b.radius = 3;
+            lv_area_t t = {co.x1 + 24, y + 3, co.x2 - 6, y + 8};
+            lv_draw_rect(L, &b, &t);
+        }
+    }
+}
+static void bt_durum_yaz(void)
+{
+    if (!s_bt_durum) return;
+    if (!ble_service_user_enabled()) { lv_label_set_text(s_bt_durum, "Off: no phone connection, no notifications"); return; }
+    if (ble_service_get_conn_handle() != 0xFFFF) {
+        const char* ad = ble_service_get_peer_name();
+        lv_label_set_text_fmt(s_bt_durum, "Connected%s%s", ad && *ad ? ": " : "", ad && *ad ? ad : "");
+    } else lv_label_set_text(s_bt_durum, "Not connected, visible to phone");
+}
+static void bt_row_cb(lv_event_t*)
+{
+    const bool on = !ble_service_user_enabled();
+    ble_service_set_user_enabled(on);
+    if (s_bt_switch && s_bt_knob) { toggle_set_checked(s_bt_switch, s_bt_knob, on); lv_obj_invalidate(s_bt_switch); }
+    bt_durum_yaz();
+}
+static void build_bt(lv_obj_t* screen)
+{
+    s_view_bt = make_view(screen, &s_bt_content);
+    make_header(s_view_bt, "Bluetooth", go_main_cb);
+    make_sep(s_bt_content, 0);
+    lv_obj_t* row = make_row(s_bt_content, 8, "Bluetooth");
+    lv_obj_add_flag(row, LV_OBJ_FLAG_CLICKABLE);
+    s_bt_switch = make_toggle_ex(row, ble_service_user_enabled(), &s_bt_knob);
+    lv_obj_align(s_bt_switch, LV_ALIGN_RIGHT_MID, -14, 0);
+    lv_obj_add_event_cb(row, bt_row_cb, LV_EVENT_CLICKED, NULL);
+    s_bt_durum = lv_label_create(s_bt_content);
+    lv_obj_set_style_text_color(s_bt_durum, lv_color_make(0x8E, 0x8E, 0x93), 0);
+    lv_obj_set_style_text_font(s_bt_durum, &lv_font_montserrat_20, 0);
+    lv_label_set_long_mode(s_bt_durum, LV_LABEL_LONG_WRAP);
+    lv_obj_set_width(s_bt_durum, SETTINGS_SAFE_W - 36);
+    lv_obj_set_pos(s_bt_durum, 18, 8 + 90 + 16);
+    bt_durum_yaz();
+    if (!s_bt_tmr) s_bt_tmr = lv_timer_create([](lv_timer_t*) {
+        if (s_view_bt && !lv_obj_has_flag(s_view_bt, LV_OBJ_FLAG_HIDDEN)) bt_durum_yaz(); }, 1000, NULL);
+    set_content_height(s_bt_content, 8 + 90 + 16 + 120);
+}
+static void build_appview(lv_obj_t* screen)
+{
+    s_view_appview = make_view(screen, &s_appview_content);
+    make_header(s_view_appview, "App View", go_main_cb);
+    make_sep(s_appview_content, 0);
+    const int32_t Y0 = 8, STEP = 108;
+    static const char* const names[2] = {"Grid View", "List View"};
+    static const lv_event_cb_t picks[2] = {[](lv_event_t*) { appview_pick(0); }, [](lv_event_t*) { appview_pick(1); }};
+    s_appview_nav.count = 0;
+    s_appview_nav.content = s_appview_content;
+    for (int i = 0; i < 2; i++) {
+        lv_obj_t* row = make_row(s_appview_content, Y0 + STEP * i, NULL);
+        lv_obj_t* pv = lv_obj_create(row);
+        lv_obj_remove_style_all(pv);
+        lv_obj_set_size(pv, 64, 64);
+        lv_obj_align(pv, LV_ALIGN_LEFT_MID, 14, 0);
+        lv_obj_clear_flag(pv, (lv_obj_flag_t)(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE));
+        lv_obj_add_flag(pv, LV_OBJ_FLAG_EVENT_BUBBLE);
+        lv_obj_add_event_cb(pv, appview_preview_draw, LV_EVENT_DRAW_MAIN, (void*)(uintptr_t)i);
+        lv_obj_t* n = lv_label_create(row);
+        lv_obj_set_style_text_font(n, &lv_font_montserrat_24, 0);
+        lv_obj_set_style_text_color(n, lv_color_white(), 0);
+        lv_label_set_text(n, names[i]);
+        lv_obj_align(n, LV_ALIGN_LEFT_MID, 92, 0);
+        lv_obj_add_flag(n, LV_OBJ_FLAG_EVENT_BUBBLE);
+        lv_obj_t* ck = lv_label_create(row);
+        lv_obj_set_style_text_font(ck, &lv_font_montserrat_28, 0);
+        lv_obj_set_style_text_color(ck, lv_color_make(0x30, 0xD1, 0x58), 0);
+        lv_label_set_text(ck, LV_SYMBOL_OK);
+        lv_obj_align(ck, LV_ALIGN_RIGHT_MID, -22, 0);
+        lv_obj_add_flag(ck, LV_OBJ_FLAG_EVENT_BUBBLE);
+        s_appview_check[i] = ck;
+        s_appview_nav.rows[s_appview_nav.count] = row;
+        s_appview_nav.cbs[s_appview_nav.count++] = picks[i];
+    }
+    lv_obj_add_event_cb(s_appview_content, nav_list_cb, LV_EVENT_PRESSED,    &s_appview_nav);
+    lv_obj_add_event_cb(s_appview_content, nav_list_cb, LV_EVENT_PRESSING,   &s_appview_nav);
+    lv_obj_add_event_cb(s_appview_content, nav_list_cb, LV_EVENT_RELEASED,   &s_appview_nav);
+    lv_obj_add_event_cb(s_appview_content, nav_list_cb, LV_EVENT_PRESS_LOST, &s_appview_nav);
+    appview_refresh();
+}
+
 static void build_power(lv_obj_t* screen)
 {
     s_view_power = make_view(screen, &s_power_content);
     make_header(s_view_power, "Power Rails", go_main_cb);
     make_sep(s_power_content, 0);
 
-#ifdef BOARD_VARIANT_LCD128
-    const int32_t Y0   = 8;
-    const int32_t STEP = 50;    /* rail row 44 + 6 boşluk */
-#else
     const int32_t Y0   = 8;
     const int32_t STEP = 108;
-#endif
     int idx = 0;
 
     /* v1.4.48 (2026-05-15): Label'lar saatte fiziksel test sonuçlarına
@@ -5313,29 +5600,348 @@ static void build_power(lv_obj_t* screen)
 
     lv_obj_t* btn_lbl = lv_label_create(btn_row);
     lv_obj_set_style_text_color(btn_lbl, lv_color_make(0xFF, 0x3B, 0x30), 0);
-#ifdef BOARD_VARIANT_LCD128
-    /* Session 38: tam metin 355 px sürüyordu (panel 204) → iki yandan
-     * kırpılıyordu. Kısa metin + küçük font. */
-    lv_obj_set_style_text_font(btn_lbl, &lv_font_montserrat_16, 0);
-    lv_label_set_text(btn_lbl, "Turn Off Watch");
-#else
     lv_obj_set_style_text_font(btn_lbl, &lv_font_montserrat_22, 0);
     lv_label_set_text(btn_lbl, "Turn Off Watch (Soft Power Off)");
-#endif
     lv_obj_center(btn_lbl);
     lv_obj_clear_flag(btn_lbl, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_flag(btn_lbl, LV_OBJ_FLAG_EVENT_BUBBLE);
 
     lv_obj_add_event_cb(btn_row, soft_poweroff_btn_cb, LV_EVENT_CLICKED, NULL);
 
-#ifdef BOARD_VARIANT_LCD128
-    set_content_height(s_power_content, btn_y + 52 + 20);   /* make_row LCD yüksekliği */
-#else
     set_content_height(s_power_content, btn_y + 90 + 20);
-#endif
 }
 
 // ─── App lifecycle ────────────────────────────────────────────────────────────
+/* ─── Notifications (2026-12-07): Apple Ayarlar > Notifications ─────────────────────────────────────────────────────
+ * Kaynaklar (ayrıntı services/notif_prefs.cpp başında):
+ *   https://support.apple.com/en-us/108369 (Notifications Indicator, Tap to Show Full Notification),
+ *   https://support.apple.com/guide/watch/change-notification-settings-apd9b833c9f3/watchos (uygulama başına
+ *   Allow Notifications / Send to Notification Center / Notifications Off),
+ *   https://support.apple.com/guide/watch/silence-notifications-for-extended-periods-apd41eadfc95/watchos (Silent, DND).
+ * Apple'da Silent / DND Kontrol Merkezi ve Focus'ta; burada da (tek giriş noktası) "FOCUS" başlığı altında durur.
+ * Uygulama listesi = saate bildirim göndermiş uygulamalar (notif_prefs, NVS). Satıra dokun → üç seçenekli alt sayfa. */
+enum { NF_IND = 0, NF_PRIV, NF_TAP, NF_SILENT, NF_DND, NF_SLEEP, NF_TOGGLES };
+static lv_obj_t*        s_nf_content = NULL;
+static lv_obj_t*        s_nfapp_content = NULL;
+static lv_obj_t*        s_nf_sw[NF_TOGGLES] = {};
+static lv_obj_t*        s_nf_knob[NF_TOGGLES] = {};
+static nav_list_state_t s_nf_nav = {};
+static nav_list_state_t s_nfapp_nav = {};
+static char             s_nf_ids[NP_APPS_MAX][64];   /* listedeki sıra → paket adı */
+static lv_obj_t*        s_nf_app_val[NP_APPS_MAX] = {};
+static int              s_nf_napps = 0;
+static int              s_nfapp_idx = -1;            /* açık alt sayfanın uygulaması */
+static lv_obj_t*        s_nfapp_check[3] = {};
+
+static bool nf_get(int i)
+{
+    switch (i) {
+        case NF_IND:    return notif_prefs_indicator();
+        case NF_PRIV:   return notif_prefs_privacy();
+        case NF_TAP:    return notif_prefs_tap_full();
+        case NF_SILENT: return notif_prefs_silent();
+        case NF_DND:    return notif_prefs_dnd_active();   /* Kontrol Merkezi ile aynı: uyku penceresinde de açık görünür */
+        case NF_SLEEP:  return notif_prefs_dnd_sleep();
+        default:        return false;
+    }
+}
+
+static void nf_refresh(void)
+{
+    for (int i = 0; i < NF_TOGGLES; i++) if (s_nf_sw[i]) toggle_set_checked(s_nf_sw[i], s_nf_knob[i], nf_get(i));
+    for (int i = 0; i < s_nf_napps; i++) if (s_nf_app_val[i])
+        lv_label_set_text(s_nf_app_val[i], notif_prefs_mode_name(notif_prefs_app_mode(s_nf_ids[i])));
+}
+
+static void nf_toggle(int i)
+{
+    const bool v = !nf_get(i);
+    switch (i) {
+        case NF_IND:    notif_prefs_set_indicator(v); break;
+        case NF_PRIV:   notif_prefs_set_privacy(v); break;
+        case NF_TAP:    notif_prefs_set_tap_full(v); break;
+        case NF_SILENT: notif_prefs_set_silent(v); break;
+        case NF_DND:    notif_prefs_toggle_dnd(); break;
+        case NF_SLEEP:  notif_prefs_set_dnd_sleep(v); break;
+        default: break;
+    }
+    nf_refresh();
+}
+
+/* Başlık (+ isteğe bağlı açıklama) + sağda anahtar. h: 90 tek satır başlık, 112 iki satır. */
+static lv_obj_t* nf_toggle_row(int32_t y, int32_t h, const char* title, const char* sub, int idx)
+{
+    lv_obj_t* row = make_row(s_nf_content, y, NULL);
+    lv_obj_set_height(row, h);
+    lv_obj_t* t = lv_label_create(row);
+    lv_obj_set_style_text_font(t, &lv_font_montserrat_22, 0);
+    lv_obj_set_style_text_color(t, lv_color_white(), 0);
+    lv_label_set_long_mode(t, LV_LABEL_LONG_WRAP);
+    lv_obj_set_width(t, SETTINGS_SAFE_W - 18 - 64 - 26);
+    lv_label_set_text(t, title);
+    lv_obj_set_pos(t, 18, 12);
+    lv_obj_add_flag(t, LV_OBJ_FLAG_EVENT_BUBBLE);
+    if (sub) {
+        lv_obj_t* d = lv_label_create(row);
+        lv_obj_set_style_text_font(d, &notif_font_16, 0);
+        lv_obj_set_style_text_color(d, lv_color_make(0xAE, 0xAE, 0xB2), 0);
+        lv_label_set_long_mode(d, LV_LABEL_LONG_DOT);
+        lv_obj_set_size(d, SETTINGS_SAFE_W - 18 - 64 - 26, 22);
+        lv_label_set_text(d, sub);
+        lv_obj_set_pos(d, 18, h - 36);
+        lv_obj_add_flag(d, LV_OBJ_FLAG_EVENT_BUBBLE);
+    }
+    s_nf_sw[idx] = make_toggle_ex(row, nf_get(idx), &s_nf_knob[idx]);
+    lv_obj_align(s_nf_sw[idx], LV_ALIGN_RIGHT_MID, -16, 0);
+    return row;
+}
+
+static lv_obj_t* nf_section(int32_t y, const char* txt)
+{
+    lv_obj_t* l = lv_label_create(s_nf_content);
+    lv_obj_set_style_text_font(l, &notif_font_16, 0);
+    lv_obj_set_style_text_color(l, lv_color_make(0x8E, 0x8E, 0x93), 0);
+    lv_label_set_text(l, txt);
+    lv_obj_set_pos(l, 18, y);
+    return l;
+}
+
+static void build_nfapp(lv_obj_t* screen);
+static void nfapp_open(int idx);
+static void nf_app_click_cb(lv_event_t* e) { nfapp_open((int)(intptr_t)lv_event_get_user_data(e)); }
+
+static void build_notif(lv_obj_t* screen)
+{
+    s_view_notif = make_view(screen, &s_nf_content);
+    make_header(s_view_notif, "Notifications", go_main_cb);
+    make_sep(s_nf_content, 0);
+
+    static const lv_event_cb_t tg[NF_TOGGLES] = {
+        [](lv_event_t*) { nf_toggle(NF_IND); },    [](lv_event_t*) { nf_toggle(NF_PRIV); },
+        [](lv_event_t*) { nf_toggle(NF_TAP); },    [](lv_event_t*) { nf_toggle(NF_SILENT); },
+        [](lv_event_t*) { nf_toggle(NF_DND); },    [](lv_event_t*) { nf_toggle(NF_SLEEP); },
+    };
+    static const struct { const char* t; const char* s; int32_t h; } k_rows[NF_TOGGLES] = {
+        { "Notifications Indicator",       "Red dot on the watch face",      90 },
+        { "Notification Privacy",          "Hide details until tapped",      90 },
+        { "Tap to Show Full Notification", "Off: details after 2.5 s",      112 },
+        { "Silent Mode",                   "No vibration for notifications", 90 },
+        { "Do Not Disturb",                "No alerts, no screen wake",      90 },
+        { "During Sleep",                  NULL,                             90 },
+    };
+    char sleep_sub[40];
+    { bool en; uint8_t on_h, off_h, br; power_service_night_get(&en, &on_h, &off_h, &br);
+      snprintf(sleep_sub, sizeof sleep_sub, "Do Not Disturb %02u:00-%02u:00", on_h, off_h); }
+
+    s_nf_nav.count = 0;
+    s_nf_nav.content = s_nf_content;
+    int32_t y = 8;
+    for (int i = 0; i < NF_TOGGLES; i++) {
+        if (i == NF_SILENT) { nf_section(y + 6, "FOCUS"); y += 34; }
+        lv_obj_t* row = nf_toggle_row(y, k_rows[i].h, k_rows[i].t, i == NF_SLEEP ? sleep_sub : k_rows[i].s, i);
+        s_nf_nav.rows[s_nf_nav.count] = row;
+        s_nf_nav.cbs[s_nf_nav.count++] = tg[i];
+        y += k_rows[i].h + 8;
+    }
+
+    /* Uygulamalar (Apple: My Watch > Notifications altındaki liste). Satır tıklaması LVGL CLICKED ile (kaydırmada
+     * tetiklenmez); nav listesi 8 satırla sınırlı. */
+    nf_section(y + 6, "APPS");
+    y += 34;
+    s_nf_napps = 0;
+    for (size_t i = 0; i < notif_prefs_app_count() && s_nf_napps < NP_APPS_MAX; i++) {
+        notification_entry_t* tmp = (notification_entry_t*)lv_malloc(sizeof(notification_entry_t));   /* ~570 B: yığına değil */
+        if (!tmp) break;
+        memset(tmp, 0, sizeof *tmp);
+        uint8_t cat = 0; np_app_mode_t m = NP_APP_ALLOW;
+        if (!notif_prefs_app_at(i, tmp->app_id, sizeof tmp->app_id, &cat, &m)) { lv_free(tmp); break; }
+        tmp->category = (notif_category_t)cat;
+        const int k = s_nf_napps++;
+        snprintf(s_nf_ids[k], sizeof s_nf_ids[k], "%s", tmp->app_id);
+
+        lv_obj_t* row = make_row(s_nf_content, y, NULL);
+        lv_obj_add_flag(row, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_add_event_cb(row, nf_app_click_cb, LV_EVENT_CLICKED, (void*)(intptr_t)k);
+        lv_obj_t* ic = notif_icon_create(row, tmp, 52);
+        lv_obj_align(ic, LV_ALIGN_LEFT_MID, 16, 0);
+        notif_vis_t vis; char vname[24]; notif_visual_get(tmp, &vis, vname, sizeof vname);
+        lv_obj_t* n = lv_label_create(row);
+        lv_obj_set_style_text_font(n, &lv_font_montserrat_22, 0);
+        lv_obj_set_style_text_color(n, lv_color_white(), 0);
+        lv_label_set_long_mode(n, LV_LABEL_LONG_DOT);
+        lv_obj_set_size(n, 170, 28);
+        lv_label_set_text(n, vis.name);
+        lv_obj_align(n, LV_ALIGN_LEFT_MID, 80, 0);
+        lv_obj_add_flag(n, LV_OBJ_FLAG_EVENT_BUBBLE);
+        lv_obj_t* v = lv_label_create(row);
+        lv_obj_set_style_text_font(v, &lv_font_montserrat_20, 0);
+        lv_obj_set_style_text_color(v, lv_color_make(0x8E, 0x8E, 0x93), 0);
+        lv_label_set_text(v, notif_prefs_mode_name(m));
+        lv_obj_align(v, LV_ALIGN_RIGHT_MID, -40, 0);
+        lv_obj_add_flag(v, LV_OBJ_FLAG_EVENT_BUBBLE);
+        s_nf_app_val[k] = v;
+        lv_obj_t* ch = lv_label_create(row);
+        lv_obj_set_style_text_font(ch, &lv_font_montserrat_20, 0);
+        lv_obj_set_style_text_color(ch, lv_color_make(0x63, 0x63, 0x66), 0);
+        lv_label_set_text(ch, LV_SYMBOL_RIGHT);
+        lv_obj_align(ch, LV_ALIGN_RIGHT_MID, -14, 0);
+        lv_obj_add_flag(ch, LV_OBJ_FLAG_EVENT_BUBBLE);
+        lv_free(tmp);
+        y += 98;
+    }
+
+    lv_obj_t* note = lv_label_create(s_nf_content);
+    lv_obj_set_style_text_font(note, &notif_font_16, 0);
+    lv_obj_set_style_text_color(note, lv_color_make(0x6E, 0x6E, 0x73), 0);
+    lv_label_set_long_mode(note, LV_LABEL_LONG_WRAP);
+    lv_obj_set_width(note, SETTINGS_SAFE_W - 36);
+    lv_label_set_text(note, s_nf_napps ? "Silenced notifications still go to Notification Center. "
+                                         "Fall alerts, SOS and alarms are never silenced."
+                                       : "Apps appear here after their first notification. "
+                                         "Fall alerts, SOS and alarms are never silenced.");
+    lv_obj_set_pos(note, 18, y + 4);
+
+    lv_obj_add_event_cb(s_nf_content, nav_list_cb, LV_EVENT_PRESSED,    &s_nf_nav);
+    lv_obj_add_event_cb(s_nf_content, nav_list_cb, LV_EVENT_PRESSING,   &s_nf_nav);
+    lv_obj_add_event_cb(s_nf_content, nav_list_cb, LV_EVENT_RELEASED,   &s_nf_nav);
+    lv_obj_add_event_cb(s_nf_content, nav_list_cb, LV_EVENT_PRESS_LOST, &s_nf_nav);
+}
+
+/* Ana listeden giriş: uygulama listesi değişmiş olabilir → sayfa her girişte yeniden kurulur (gizliyken silinir). */
+static void go_notif_cb(lv_event_t* e)
+{
+    (void)e;
+    if (s_view_notif && lv_obj_has_flag(s_view_notif, LV_OBJ_FLAG_HIDDEN)) {
+        lv_anim_delete(s_view_notif, NULL);
+        lv_obj_delete(s_view_notif);
+        s_view_notif = NULL; s_nf_content = NULL;
+        for (int i = 0; i < NF_TOGGLES; i++) s_nf_sw[i] = s_nf_knob[i] = NULL;
+        for (int i = 0; i < NP_APPS_MAX; i++) s_nf_app_val[i] = NULL;
+        s_nf_napps = 0;
+    }
+    ensure_view(&s_view_notif, build_notif);
+    nf_refresh();
+    lv_obj_t* old = current_visible_view();
+    if (old == s_view_notif) return;
+    slide_forward(old, s_view_notif);
+}
+
+/* ─── Uygulama alt sayfası: Apple'ın üç seçeneği ─────────────────────────────────────────────────────────────────── */
+static void nfapp_refresh(void)
+{
+    if (s_nfapp_idx < 0) return;
+    const np_app_mode_t m = notif_prefs_app_mode(s_nf_ids[s_nfapp_idx]);
+    for (int i = 0; i < 3; i++) if (s_nfapp_check[i]) {
+        if (i == (int)m) lv_obj_clear_flag(s_nfapp_check[i], LV_OBJ_FLAG_HIDDEN);
+        else             lv_obj_add_flag(s_nfapp_check[i], LV_OBJ_FLAG_HIDDEN);
+    }
+}
+static void nfapp_pick(np_app_mode_t m)
+{
+    if (s_nfapp_idx < 0) return;
+    notif_prefs_set_app_mode(s_nf_ids[s_nfapp_idx], m);
+    nfapp_refresh();
+    nf_refresh();
+}
+static void nfapp_back_cb(lv_event_t* e)
+{
+    (void)e;
+    nf_refresh();
+    lv_obj_t* old = current_visible_view();
+    if (old == s_view_notif || !s_view_notif) return;
+    slide_back(old, s_view_notif);
+}
+
+static void build_nfapp(lv_obj_t* screen)
+{
+    char ttl[40] = "App";
+    if (s_nfapp_idx >= 0) {
+        notification_entry_t* tmp = (notification_entry_t*)lv_malloc(sizeof(notification_entry_t));
+        if (tmp) {
+            memset(tmp, 0, sizeof *tmp);
+            snprintf(tmp->app_id, sizeof tmp->app_id, "%s", s_nf_ids[s_nfapp_idx]);
+            notif_vis_t vis; char vname[24]; notif_visual_get(tmp, &vis, vname, sizeof vname);
+            snprintf(ttl, sizeof ttl, "%s", vis.name);
+            lv_free(tmp);
+        }
+    }
+    s_view_nfapp = make_view(screen, &s_nfapp_content);
+    make_header(s_view_nfapp, ttl, nfapp_back_cb);
+    make_sep(s_nfapp_content, 0);
+
+    static const char* const k_opt[3]  = { "Allow Notifications", "Send to Notification Center", "Notifications Off" };
+    static const char* const k_desc[3] = { "Alert, vibration and Notification Center",
+                                           "No alert, no vibration, no wake",
+                                           "Nothing from this app on the watch" };
+    static const lv_event_cb_t picks[3] = {
+        [](lv_event_t*) { nfapp_pick(NP_APP_ALLOW); }, [](lv_event_t*) { nfapp_pick(NP_APP_CENTER); },
+        [](lv_event_t*) { nfapp_pick(NP_APP_OFF); },
+    };
+    s_nfapp_nav.count = 0;
+    s_nfapp_nav.content = s_nfapp_content;
+    const int32_t Y0 = 8, H = 112, STEP = 120;
+    for (int i = 0; i < 3; i++) {
+        lv_obj_t* row = make_row(s_nfapp_content, Y0 + STEP * i, NULL);
+        lv_obj_set_height(row, H);
+        lv_obj_t* t = lv_label_create(row);
+        lv_obj_set_style_text_font(t, &lv_font_montserrat_22, 0);
+        lv_obj_set_style_text_color(t, lv_color_white(), 0);
+        lv_label_set_long_mode(t, LV_LABEL_LONG_WRAP);
+        lv_obj_set_width(t, SETTINGS_SAFE_W - 18 - 60);
+        lv_label_set_text(t, k_opt[i]);
+        lv_obj_set_pos(t, 18, 12);
+        lv_obj_add_flag(t, LV_OBJ_FLAG_EVENT_BUBBLE);
+        lv_obj_t* d = lv_label_create(row);
+        lv_obj_set_style_text_font(d, &notif_font_16, 0);
+        lv_obj_set_style_text_color(d, lv_color_make(0xAE, 0xAE, 0xB2), 0);
+        lv_label_set_long_mode(d, LV_LABEL_LONG_DOT);
+        lv_obj_set_size(d, SETTINGS_SAFE_W - 18 - 60, 22);
+        lv_label_set_text(d, k_desc[i]);
+        lv_obj_set_pos(d, 18, H - 34);
+        lv_obj_add_flag(d, LV_OBJ_FLAG_EVENT_BUBBLE);
+        lv_obj_t* ck = lv_label_create(row);
+        lv_obj_set_style_text_font(ck, &lv_font_montserrat_28, 0);
+        lv_obj_set_style_text_color(ck, lv_color_make(0x30, 0xD1, 0x58), 0);
+        lv_label_set_text(ck, LV_SYMBOL_OK);
+        lv_obj_align(ck, LV_ALIGN_RIGHT_MID, -20, 0);
+        lv_obj_add_flag(ck, LV_OBJ_FLAG_EVENT_BUBBLE);
+        s_nfapp_check[i] = ck;
+        s_nfapp_nav.rows[s_nfapp_nav.count] = row;
+        s_nfapp_nav.cbs[s_nfapp_nav.count++] = picks[i];
+    }
+    lv_obj_add_event_cb(s_nfapp_content, nav_list_cb, LV_EVENT_PRESSED,    &s_nfapp_nav);
+    lv_obj_add_event_cb(s_nfapp_content, nav_list_cb, LV_EVENT_PRESSING,   &s_nfapp_nav);
+    lv_obj_add_event_cb(s_nfapp_content, nav_list_cb, LV_EVENT_RELEASED,   &s_nfapp_nav);
+    lv_obj_add_event_cb(s_nfapp_content, nav_list_cb, LV_EVENT_PRESS_LOST, &s_nfapp_nav);
+}
+
+static void nfapp_open(int idx)
+{
+    if (idx < 0 || idx >= s_nf_napps) return;
+    if (s_view_nfapp) {   /* başlık uygulamaya göre: gizli eski sayfa silinip yeniden kurulur */
+        if (!lv_obj_has_flag(s_view_nfapp, LV_OBJ_FLAG_HIDDEN)) return;
+        lv_anim_delete(s_view_nfapp, NULL);
+        lv_obj_delete(s_view_nfapp);
+        s_view_nfapp = NULL; s_nfapp_content = NULL;
+        for (int i = 0; i < 3; i++) s_nfapp_check[i] = NULL;
+    }
+    s_nfapp_idx = idx;
+    ensure_view(&s_view_nfapp, build_nfapp);
+    nfapp_refresh();
+    lv_obj_t* old = current_visible_view();
+    if (old == s_view_nfapp) return;
+    slide_forward(old, s_view_nfapp);
+}
+
+static void nf_reset_ptrs(void)   /* on_stop: nesneler ekranla silinir */
+{
+    s_view_notif = NULL; s_nf_content = NULL; s_view_nfapp = NULL; s_nfapp_content = NULL;
+    for (int i = 0; i < NF_TOGGLES; i++) s_nf_sw[i] = s_nf_knob[i] = NULL;
+    for (int i = 0; i < NP_APPS_MAX; i++) s_nf_app_val[i] = NULL;
+    for (int i = 0; i < 3; i++) s_nfapp_check[i] = NULL;
+    s_nf_napps = 0; s_nfapp_idx = -1;
+}
+
 static void on_start(lv_obj_t* screen)
 {
     ESP_LOGI(TAG, "Settings starting");
@@ -5347,7 +5953,9 @@ static void on_start(lv_obj_t* screen)
      * WiFi'yi açınca (wifi_enable_task / scan / connect kendi içinde init eder)
      * kurulur — eager init ~20 KB heap'i kalıcı alıyordu ve WiFi'ye hiç
      * dokunmayan akışlarda bile bu maliyeti ödetiyordu. */
-    s_wifi_enabled = wifi_service_is_connected();
+    /* 2026-12-10 (kullanıcı: "ayarlarda kapalı görünüyor ama MQTT bağlanmaya çalışıyor"): düğme bağlantı durumunu değil
+     * kullanıcının Wi-Fi tercihini gösterir (Kontrol Merkezi ile aynı). Bağlantı durumu ağ listesinde görünür. */
+    s_wifi_enabled = wifi_service_get_user_preference();
 
     // Session 13 (B): yalnız ana menü kurulur; alt sayfalar ilk girişte (ensure_view)
     s_screen = screen;
@@ -5360,11 +5968,18 @@ static void on_start(lv_obj_t* screen)
 static void on_stop(void)
 {
     ESP_LOGI(TAG, "Settings stopping");
+    if (s_qr_ov) qr_portal_close(true);
     wifi_service_scan_cancel();
     /* Timer sil (LVGL nesnesinden bağımsız) */
     if (s_close_timer)           { lv_timer_del(s_close_timer);           s_close_timer = NULL; }
     if (s_pw_hide_timer)         { lv_timer_del(s_pw_hide_timer);         s_pw_hide_timer = NULL; }
     if (s_commit_timer)          { lv_timer_del(s_commit_timer);          s_commit_timer = NULL; }
+#ifdef SETTINGS_BATTERY
+    if (s_bat_timer)             { lv_timer_del(s_bat_timer);             s_bat_timer = NULL; }
+    s_bat_status = NULL;
+    s_tap_val = NULL;
+    for (int i = 0; i < BP_COUNT; i++) s_bat_days[i] = NULL;
+#endif
     s_pw_len = 0;
     secure_zero(s_pw_real, sizeof(s_pw_real));   /* audit #3: BSS plaintext leak fix */
     /* Tüm widget pointer'larını sıfırla; LVGL nesneleri screen silinince zaten yok olur */
@@ -5386,7 +6001,15 @@ static void on_stop(void)
     s_stroke_live        = false;
     s_last_ap_count      = 0;
     s_view_main = s_view_general = s_view_about = s_view_network = s_view_display = NULL;
+#ifdef SETTINGS_BATTERY
+    s_view_battery = NULL;
+    for (int i = 0; i < BP_COUNT; i++) s_bat_check[i] = NULL;
+#endif
     s_view_auto_update = NULL;   /* Session 13: tembel inşa — HEPSİ sıfırlanmalı */
+    s_view_appview = NULL; s_appview_content = NULL; s_appview_check[0] = s_appview_check[1] = NULL;
+    if (s_bt_tmr) { lv_timer_delete(s_bt_tmr); s_bt_tmr = NULL; }
+    s_view_bt = s_bt_content = s_bt_switch = s_bt_knob = s_bt_durum = NULL;
+    nf_reset_ptrs();   /* 2026-12-07: Notifications sayfaları */
     s_screen           = NULL;
     s_view_storage     = NULL;   /* v1.2.3 */
     s_storage_content  = NULL;
@@ -5446,7 +6069,7 @@ static void on_resume(void)
 {
     reset_to_root();
 }
-static void on_pause(void)  {}
+static void on_pause(void)  { if (s_qr_ov) qr_portal_close(true); }   /* 2026-12-07: telefon bağlantısı arkada açık kalmasın */
 static bool on_event(const os_event_t* e) { (void)e; return false; }
 
 // ─── Interface export ─────────────────────────────────────────────────────────

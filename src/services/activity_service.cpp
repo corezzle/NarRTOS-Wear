@@ -1,4 +1,3 @@
-#ifdef TRACKER_FEATURES
 #include "activity_service.h"
 #include "sensor_service.h"
 #include "vibration_service.h"
@@ -7,6 +6,54 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <string.h>
+#include <esp_attr.h>
+#include <nvs.h>
+#include <time.h>
+
+/* 2026-12-05: günlük sayaçlar (sağlık uygulaması) */
+typedef struct { uint32_t magic; int16_t yday, year; uint32_t steps_base; uint32_t active_s; } day_ctr_t;
+RTC_NOINIT_ATTR static day_ctr_t s_day;
+#define DAY_MAGIC 0xDA7E0001u
+#define ACTIVE_SPM 60
+
+static void day_save_nvs(void)
+{
+    nvs_handle_t h;
+    if (nvs_open("actday", NVS_READWRITE, &h) == ESP_OK) { nvs_set_blob(h, "d", &s_day, sizeof s_day); nvs_commit(h); nvs_close(h); }
+}
+
+static void day_tick(uint32_t total, uint32_t spm)
+{
+    time_t now = time(NULL);
+    if (now < 1700000000) return;                    /* saat bilinmiyor */
+    struct tm tm; localtime_r(&now, &tm);
+    if (s_day.magic != DAY_MAGIC) {                  /* güç kesildi: NVS'ten dene */
+        nvs_handle_t h = 0; size_t n = sizeof s_day; bool got = false;
+        if (nvs_open("actday", NVS_READONLY, &h) == ESP_OK) {
+            got = nvs_get_blob(h, "d", &s_day, &n) == ESP_OK && s_day.magic == DAY_MAGIC;
+            nvs_close(h);
+        }
+        if (!got) { s_day.magic = DAY_MAGIC; s_day.yday = -1; }
+    }
+    if (s_day.yday != tm.tm_yday || s_day.year != tm.tm_year) {
+        s_day.yday = (int16_t)tm.tm_yday; s_day.year = (int16_t)tm.tm_year;
+        s_day.steps_base = total; s_day.active_s = 0;
+        day_save_nvs();
+    }
+    if (total < s_day.steps_base) s_day.steps_base = total;   /* sayaç sıfırlandıysa */
+    if (spm >= ACTIVE_SPM) s_day.active_s++;
+    static int64_t s_last_save = 0;
+    const int64_t us = esp_timer_get_time();
+    if (us - s_last_save > 900000000LL) { s_last_save = us; day_save_nvs(); }
+}
+
+void activity_service_today(uint32_t* steps, uint32_t* active_min)
+{
+    const uint32_t total = sensor_service_get_steps();
+    const bool ok = s_day.magic == DAY_MAGIC && s_day.yday >= 0;
+    if (steps) *steps = ok && total >= s_day.steps_base ? total - s_day.steps_base : 0;
+    if (active_min) *active_min = ok ? s_day.active_s / 60 : 0;
+}
 
 static const char* TAG = "ActivitySvc";
 
@@ -52,6 +99,7 @@ static void tick(void)
     s_cur.since_motion_s = (uint32_t)((esp_timer_get_time() - s_last_motion_us) / 1000000);
     s_cur.simulated = s_sim_on;
     s_cur.taps_per_min = tpm;
+    day_tick(total, spm);
 }
 
 static void activity_task(void* arg)
@@ -71,4 +119,3 @@ void activity_service_get(activity_t* out) { if (out) *out = s_cur; }
 void activity_service_set_thresholds(uint16_t w, uint16_t r) { if (w) s_walk_spm = w; if (r > w) s_run_spm = r; }
 void activity_service_simulate(activity_state_t s) { s_sim_on = true; s_sim_state = s; ESP_LOGW(TAG, "SIM %s", activity_state_name(s)); }
 void activity_service_simulate_off(void) { s_sim_on = false; ESP_LOGW(TAG, "sim off"); }
-#endif /* TRACKER_FEATURES */

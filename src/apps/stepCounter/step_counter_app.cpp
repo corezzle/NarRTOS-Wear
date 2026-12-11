@@ -18,6 +18,7 @@
 #include "step_counter_app.h"
 #include "../../core/app_manager.h"
 #include "../../core/event_bus.h"
+#include "../../services/sensor_service.h"
 #include <lvgl.h>
 #include <esp_log.h>
 
@@ -26,6 +27,16 @@ static const char* TAG = "StepApp";
 static lv_obj_t* s_lbl_steps = NULL;
 static lv_obj_t* s_arc_goal  = NULL;
 static lv_obj_t* s_lbl_pct   = NULL;
+
+static bool on_event(const os_event_t* event);
+/* 2026-12-07: EVENT_STEP_COUNT artık yalnız adım değişince geliyor → açılışta / dönüşte güncel değer doğrudan okunur */
+static void show_current_steps(void)
+{
+    os_event_t ev = {};
+    ev.type = EVENT_STEP_COUNT;
+    ev.data = sensor_service_get_steps();
+    (void)on_event(&ev);
+}
 
 #define DAILY_GOAL  10000
 
@@ -45,11 +56,9 @@ static void on_start(lv_obj_t* screen)
     // ── Başlık ────────────────────────────────────────────────────────────────
     lv_obj_t* back_hint = lv_label_create(screen);
     lv_obj_set_style_text_color(back_hint, lv_color_make(0x44, 0x44, 0x44), 0);
-#ifdef BOARD_VARIANT_LCD128
-    /* Session 38: yuvarlak ekranda sol-üst köşe bezelin altında kalıyor
-     * (y=18'de görünür kiriş x=45..195). Metin atılıp yalnız ok bırakıldı
-     * ve daireye girecek şekilde içeri alındı. */
-    lv_obj_align(back_hint, LV_ALIGN_TOP_LEFT, 54, 22);
+#if   defined(DISP_CORNER_R)
+    /* köşesi yuvarlak dikdörtgen ekran: (20,18) eğrinin dışında kalıyordu */
+    lv_obj_align(back_hint, LV_ALIGN_TOP_LEFT, 44, 32);
     lv_label_set_text(back_hint, LV_SYMBOL_LEFT);
 #else
     lv_obj_align(back_hint, LV_ALIGN_TOP_LEFT, 20, 18);
@@ -67,16 +76,8 @@ static void on_start(lv_obj_t* screen)
 
     // ── Hedef ilerleme halkası (cyan) ──────────────────────────────────────────
     s_arc_goal = lv_arc_create(screen);
-#ifdef BOARD_VARIANT_LCD128
-    /* Session 38: 290x290 halka 240 ekranda yarıçapı 145 px — görünür
-     * dairenin (r=120) DIŞINDA kalıyordu, ilerleme halkası neredeyse hiç
-     * görünmüyordu. 200x200 → yarıçap 100, kenarla 20 px pay. */
-    lv_obj_set_size(s_arc_goal, 200, 200);
-    lv_obj_align(s_arc_goal, LV_ALIGN_CENTER, 0, 6);
-#else
     lv_obj_set_size(s_arc_goal, 290, 290);
     lv_obj_align(s_arc_goal, LV_ALIGN_CENTER, 0, 10);
-#endif
 
     // Arka plan halkası: koyu
     lv_obj_set_style_arc_color(s_arc_goal, lv_color_make(0x1A, 0x1A, 0x1A), LV_PART_MAIN);
@@ -112,19 +113,12 @@ static void on_start(lv_obj_t* screen)
     // ── Hedef etiketi (alt) ───────────────────────────────────────────────────
     lv_obj_t* lbl_goal = lv_label_create(screen);
     lv_obj_set_style_text_color(lbl_goal, lv_color_make(0x55, 0x55, 0x55), 0);
-#ifdef BOARD_VARIANT_LCD128
-    /* Session 38: tam metin 162 px, y=204..220'de görünür kiriş x=54..186
-     * (132 px) → iki ucu bezelin altında kalıyordu. Kısa metin + yukarı. */
-    lv_obj_set_style_text_font(lbl_goal, &lv_font_montserrat_12, 0);
-    lv_obj_align(lbl_goal, LV_ALIGN_BOTTOM_MID, 0, -30);
-    lv_label_set_text_fmt(lbl_goal, "Goal %d", DAILY_GOAL);
-#else
     lv_obj_align(lbl_goal, LV_ALIGN_BOTTOM_MID, 0, -20);
     lv_label_set_text_fmt(lbl_goal, "Daily goal: %d steps", DAILY_GOAL);
-#endif
+    show_current_steps();
 }
 
-static void on_resume(void) { ESP_LOGD(TAG, "StepCounter resumed"); }
+static void on_resume(void) { show_current_steps(); ESP_LOGD(TAG, "StepCounter resumed"); }
 static void on_pause(void)  { ESP_LOGD(TAG, "StepCounter paused"); }
 
 static void on_stop(void)

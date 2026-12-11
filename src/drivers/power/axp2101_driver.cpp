@@ -161,8 +161,10 @@ static esp_err_t axp_set_bit(uint8_t reg, uint8_t mask, bool value)
 
 // ─── PMIC IRQ Handler ─────────────────────────────────────────────────────────
 
+volatile uint32_t g_isr_pmic = 0;   /* 2026-12-05 kara kutu: kesme sayacı */
 static void IRAM_ATTR pmic_irq_isr(void* arg)
 {
+    g_isr_pmic++;
     // IRQ detayı task context'te okunacak; şimdilik genel event yayımla.
     // power_service_update() bir sonraki döngüde detayları okur.
     event_bus_publish_from_isr(EVENT_LOW_BATTERY, 0);  // placeholder
@@ -200,16 +202,55 @@ esp_err_t axp2101_init(void)
         return ESP_ERR_NOT_FOUND;
     }
 
-#ifdef BOARD_VARIANT_NAR
+    /* 2026-11-20 teshis: yazilim PMIC'e ayar yazmadan ONCE butun register'larin dokumu (yalniz 0x26 uyandirma
+     * yazildi). Waveshare kartinin (pilsiz calisiyor) tools/pmic_dump.py dokumuyle karsilastirmak icin. Salt okuma. */
+    for (int taban = 0; taban < 256; taban += 16) {
+        char l[80]; int p = snprintf(l, sizeof l, "[pmic-dump] %02X:", taban);
+        for (int r = taban; r < taban + 16; r++) {
+            uint8_t v = 0;
+            p += (axp_read_u8((uint8_t)r, &v) == ESP_OK) ? snprintf(l + p, sizeof l - p, " %02X", v)
+                                                         : snprintf(l + p, sizeof l - p, " --");
+        }
+        ESP_LOGI(TAG, "%s", l);
+    }
+
     /* 2026-11-10: PWRON (guc tusu) hatti bu kartta surekli dusuk: PMIC uzun-basis kesmesi veriyor
      * (REG 0x49 bit2), GPIO10 = 0. PMIC varsayilani (REG 0x22 = 0x06, OFFLEVEL 6 sn) karti her acilistan 6 sn sonra
      * kapatiyordu (USB portu ~5,5 sn gorunup kayboluyordu). "PWRON > OFFLEVEL as POWEROFF source" (bit1) kapatilir;
      * register ucucu oldugu icin her acilista yazilir. Asiri isi korumasi (bit2) ve diger bitler degismez.
      * Hattin neden dusuk kaldigi donanimda olculecek (PWRON pini / yan tus / BSS138).
+     * 2026-12-05 GUNCELLEME (kullanici karari): saat derlemesinde (NAR_PWRON_HARD_OFF) ozellik, acilistan 15 sn sonra
+     * PWRON hatti takili DEGILSE ve OFFLEVEL 10 sn ile yeniden acilir (axp2101_pwron_hard_off_enable). Burada acilista
+     * yine kapatilir; takili hatli kartta hic acilmaz.
      * KALICI KARAR (2026-11-10): bu ozellik NAR'da HER ZAMAN KAPALI kalir. Bu satiri kaldirma, baska bir
      * yerde 0x22 bit1'i yeniden acma; hat onarilsa bile karar degismeden dokunma. */
     (void)axp_set_bit(0x22, 0x02, false);
-#endif
+
+    /* 2026-11-20 (Emin): sarj regulatoru acik. REG 0x18 bit1 = sarj etkin (XPowersLib AXP2101 eslemesi).
+     * Bir gun kapatildi (pilsiz acilmama icin), ise yaramadi: pilsiz kartta ESP hic baslamiyor, sorun yazilimdan once.
+     * Pil takiliyken PMIC hic kapanmadigi icin eski "kapali" ayari register'da kalir; bu yuzden acikca yeniden acilir. */
+    (void)axp_set_bit(0x18, 0x02, true);
+    {
+        uint8_t r18 = 0;
+        if (axp_read_u8(0x18, &r18) == ESP_OK)
+            ESP_LOGI(TAG, "Sarj regulatoru ACIK (REG 0x18 = 0x%02X, bit1 = %d)", r18, (r18 >> 1) & 1);
+    }
+
+    /* 2026-11-20 teshis: PMIC'in son acilis (REG 0x20) ve kapanis (REG 0x21) nedeni. PMIC VBUS varken kapanirsa
+     * kayit korunur, POWER tusuyla acilinca burada gorunur. Bit adlari XPowersLib eslemesi; yalniz okunur. */
+    {
+        uint8_t on_src = 0, off_src = 0;
+        if (axp_read_u8(0x20, &on_src) == ESP_OK && axp_read_u8(0x21, &off_src) == ESP_OK) {
+            ESP_LOGW(TAG, "[pmic-neden] acilis 0x%02X:%s%s%s%s%s%s | kapanis 0x%02X:%s%s%s%s%s%s%s%s",
+                     on_src, (on_src & 0x01) ? " POWER-tus" : "", (on_src & 0x02) ? " IRQ" : "",
+                     (on_src & 0x04) ? " VBUS-takildi" : "", (on_src & 0x08) ? " pil-sarj" : "",
+                     (on_src & 0x10) ? " pil-takildi" : "", (on_src & 0x20) ? " EN" : "",
+                     off_src, (off_src & 0x01) ? " POWER-tus-kisa" : "", (off_src & 0x02) ? " yazilim-kapatma" : "",
+                     (off_src & 0x04) ? " POWER-tus-uzun" : "", (off_src & 0x08) ? " VSYS-dusuk" : "",
+                     (off_src & 0x10) ? " VBUS-yuksek" : "", (off_src & 0x20) ? " DCDC-dusuk" : "",
+                     (off_src & 0x40) ? " DCDC-yuksek" : "", (off_src & 0x80) ? " asiri-isi" : "");
+        }
+    }
     if (chip_id == AXP2101_CHIP_ID) ESP_LOGI(TAG, "AXP2101 Chip ID OK (0x%02X)", chip_id);
 
     // ── Display güç rayı voltaj ayarı (ALDO2 → DS1_PWR_EN) ───────────────────
@@ -231,7 +272,6 @@ esp_err_t axp2101_init(void)
     //   - Fresh boot: hep ON → touch/IMU/RTC çalışır.
     //   - Sync wake: main.cpp handle_wakeup_reason sonrası tekrar OFF yapar
     //     (silent mode + battery saving).
-#ifdef BOARD_VARIANT_NAR
     /* 2026-10-30 (Emin + Claude): dev kit şematiğinde ALDO4 = ICM-42670 **VDDIO**
      * (VDD = VCC3V3); I²C pull-up'ları A3V3 3,3 V. VDDIO 1,8 V iken IMU'nun
      * SDA/SCL girişleri sürekli VDDIO+1,5 V gördü → üç IMU 3-5 dakikada pinlerini
@@ -243,7 +283,6 @@ esp_err_t axp2101_init(void)
     (void)axp_set_bit(AXP_REG_LDO_ONOFF, (1 << 3), true);              // ALDO4 AÇIK (önce)
     vTaskDelay(pdMS_TO_TICKS(5));
     ESP_LOGI(TAG, "ALDO4 (IMU VDDIO) -> ON @ 3.3V, ALDO1'den once (I2C 3,3 V hatti)");
-#endif
     ESP_ERROR_CHECK(axp_write(AXP_REG_ALDO1_VOL, 0x1C));  // 3.3V
     ESP_ERROR_CHECK(axp_set_bit(AXP_REG_LDO_ONOFF, AXP_ALDO1_EN_BIT, true));
 
@@ -255,13 +294,10 @@ esp_err_t axp2101_init(void)
      * (register'lar uçucu). DCDC5 (0x80 bit4 / 0x86) bilerek ELLENMEZ: `Vsys/DCDC5`
      * hattı VSYS düğümüne bağlı. */
     if (chip_id == 0x47) {
-#ifndef BOARD_VARIANT_NAR
-        (void)axp_write(0x95, 0x0D);                                   // ALDO4 1.8 V — IMU VDD
-        (void)axp_set_bit(AXP_REG_LDO_ONOFF, (1 << 3), true);          // ALDO4 AÇIK (kapanırsa I2C kilitlenir)
-#endif
         (void)axp_write(0x94, 0x19);                                   // ALDO3 3.0 V — titreşim motoru
         (void)axp_set_bit(AXP_REG_LDO_ONOFF, (1 << 2), true);
         (void)axp_write(0x15, 0x06);                                   // VBUS voltaj eşiği 4.36 V
+        /* 2026-11-20: 500 mA denendi (22:b0): kart acilir acilmaz USB'den dustu, hic gorunmedi. 1500 mA'ya geri alindi. */
         (void)axp_write(0x16, 0x04);                                   // VBUS akım limiti 1500 mA (varsayılan 500 mA)
         (void)axp_write(0x50, 0x12);                                   // TS: harici giriş, şarjı etkilemez (NTC checklist'te okunur)
         ESP_LOGI(TAG, "0x47 (lineer surum): ALDO3 3.0V, ALDO4 acik, VBUS limiti 1500 mA yazildi");
@@ -302,8 +338,8 @@ esp_err_t axp2101_init(void)
         axp_read_u8(AXP_REG_COM_STAT0,    &stat0);
         axp_read_u8(AXP_REG_BAT_PERCENT,  &soc);
         axp_read   (AXP_REG_VBAT_H,        vbat, 2);
-        uint16_t vraw = ((uint16_t)(vbat[0] & 0x3F) << 8) | vbat[1];
-        uint16_t vmv  = (uint16_t)((vraw * 11) / 10);
+        uint16_t vraw = ((uint16_t)(vbat[0] & 0x1F) << 8) | vbat[1];
+        uint16_t vmv  = vraw;   /* 1 mV/LSB (XPowersLib getBattVoltage); 2026-12-05: x1,1 ölçeği hatalıydı */
         ESP_LOGI(TAG, "Diag: STAT0=0x%02X  SOC=%u%%  VBAT=%umV (raw=0x%04X)",
                  stat0, soc, vmv, vraw);
         ESP_LOGI(TAG, "       %s  %s  %s",
@@ -339,8 +375,15 @@ esp_err_t axp2101_init(void)
         gpio_isr_handler_add((gpio_num_t)PIN_PMIC_IRQ, pmic_irq_isr, NULL);
     }
 
+    /* 2026-12-06 güç: NAR-ESP32S3R16-32 SiP şemasında (netlist) DCDC2/3/4'ün LX/FB pinleri ve BLDO1/BLDO2 çıkışı
+     * HİÇBİR YERE bağlı değil; eFuse varsayılanıyla açık geliyorlardı (yük yokken boşta akım). Kalıcı kapatılır.
+     * Kullanılan raylar: DCDC1 = VCC3V3 (ESP, IMU VDD, kodek), ALDO1 = A3V3 (dokunmatik), ALDO2 = ekran,
+     * ALDO3 = SiP dışı (saat kartı), ALDO4 = IMU VDDIO, RTCLDO = RTC. Ölçüm: `raytest` (docs/guc-kurallari.md §5). */
+    (void)axp_set_bit(AXP_REG_DCDC_ONOFF, AXP_DCDC2_EN_BIT | AXP_DCDC3_EN_BIT | AXP_DCDC4_EN_BIT, false);
+    (void)axp_set_bit(AXP_REG_LDO_ONOFF, AXP_BLDO1_EN_BIT | AXP_BLDO2_EN_BIT, false);
+    ESP_LOGI(TAG, "NAR: bagsiz raylar kapatildi (DCDC2/3/4, BLDO1/2)");
     s_available = true;
-    ESP_LOGI(TAG, "AXP2101 init OK (charge=300mA, all rails ON)");
+    ESP_LOGI(TAG, "AXP2101 init OK (charge=300mA)");
     return ESP_OK;
 }
 
@@ -366,12 +409,13 @@ esp_err_t axp2101_get_bat_status(axp2101_bat_status_t* out)
     if (ret != ESP_OK) return ret;
     out->percent = (pct > 100) ? 100 : pct;
 
-    // 2. Gerilim (14-bit ADC, 1.1mV/LSB)
+    // 2. Gerilim (13-bit, 1 mV/LSB — XPowersLib getBattVoltage: H5L8). 2026-12-05: önceki x1,1 ölçeği pili
+    //    4,15 V iken 4,57 V gösteriyordu (şarj sonu 4,2 V ile çelişkili okuma).
     uint8_t vbat[2];
     ret = axp_read(AXP_REG_VBAT_H, vbat, 2);
     if (ret != ESP_OK) return ret;
-    uint16_t vraw = ((uint16_t)(vbat[0] & 0x3F) << 8) | vbat[1];
-    out->voltage_mv = (uint16_t)((vraw * 11) / 10);  // ~1.1mV/LSB
+    uint16_t vraw = ((uint16_t)(vbat[0] & 0x1F) << 8) | vbat[1];
+    out->voltage_mv = vraw;
 
     // 3. Akım (13-bit, signed, 0.5mA/LSB)
     uint8_t ibat[2];
@@ -385,14 +429,15 @@ esp_err_t axp2101_get_bat_status(axp2101_bat_status_t* out)
     uint8_t stat1 = 0;
     ret = axp_read_u8(AXP_REG_COM_STAT1, &stat1);
     if (ret != ESP_OK) return ret;
-    uint8_t chg_state = (stat1 >> 5) & 0x07;
-    switch (chg_state) {
-        case 0: out->charge_state = AXP_CHARGE_DISCHARGE; break;
-        case 1:
-        case 2: out->charge_state = AXP_CHARGE_CHARGING;  break;
-        case 4: out->charge_state = AXP_CHARGE_FULL;      break;
-        default: out->charge_state = AXP_CHARGE_UNKNOWN;  break;
-    }
+    /* 2026-12-05 düzeltme (veri sayfası V1.4 §6.13.2.2 REG 01): [6:5] pil akım yönü 00 bekleme / 01 şarj /
+     * 10 deşarj; [2:0] şarj durumu (100 = şarj bitti). Eskiden [7:5] tek alan sayılıyordu: deşarj (10 → 2)
+     * "şarj oluyor" okunuyordu → pilde geçen süre (pil dilimi) hiç kaydedilmedi, şarj simgesi pilde de yandı. */
+    const uint8_t dir = (stat1 >> 5) & 0x03;
+    const uint8_t chg = stat1 & 0x07;
+    if (dir == 1)       out->charge_state = AXP_CHARGE_CHARGING;
+    else if (chg == 4)  out->charge_state = AXP_CHARGE_FULL;
+    else if (dir == 2)  out->charge_state = AXP_CHARGE_DISCHARGE;
+    else                out->charge_state = AXP_CHARGE_DISCHARGE;   /* bekleme: şarj yok */
 
     out->is_low = (out->percent <= AXP_LOW_BAT_THRESHOLD_PCT);
 
@@ -680,7 +725,8 @@ esp_err_t axp2101_prepare_deep_sleep(void)
      * Yöneticinin uyarısı sonrası tekrar datasheet incelemesi: sleep boyunca
      * hala AXP2101'in fuel gauge, BAT detection ve IRQ devreleri aktifti.
      * Bu monitoring fonksiyonları sleep'te gereksiz ve sürekli akım çekiyor:
-     *   - Fuel gauge: coulomb counter math overhead (100-300 µA)
+     *   - Fuel gauge: E-Gauge algoritması (2026-12-05 not: veri sayfası V1.4 §6.11 coulomb sayacından söz
+     *     etmiyor; SOC gerilim + pil modeli (REG A1 BROM) + kendi kendine öğrenmeyle; akım tahmini doğrulanmadı)
      *   - BAT detection: "batarya takılı mı?" polling (50-100 µA)
      *   - IRQ enables: charge/low-bat IRQ source aktif (50-200 µA)
      * Hepsi axp2101_init'te varsayılana geri yükleniyor (her wake'te). */
@@ -805,6 +851,60 @@ esp_err_t axp2101_set_charge_current_auto(uint16_t mah)
 //   - Quiescent: ~40 µA (datasheet) + USB pull-ups + LED = ~5 mA toplam
 //
 // Bu fonksiyon DÖNMEZ — ESP32 power kaybeder ve halt eder.
+
+/* 2026-12-05: güç tuşu uzun basış (PMIC kesme durumu REG 0x49 bit2; IRQ_EN1 = 0x0C ile açık, PMIC_IRQ hattı
+ * bağlı olmadığı için yoklanır). Okununca temizlenir. REG 0x22 bit1 (PMIC'in kendi uzun basış kapatması)
+ * NAR'da kalıcı kapalı; bu, yazılımın onaylı kapatması içindir. */
+/* 2026-12-05: PWRON uzun basış durum biti (REG 0x49 bit2) — temizlemeden oku / yalnız temizle. */
+bool axp2101_pkey_long_pending(void)
+{
+    uint8_t st = 0;
+    return s_available && axp_read_u8(AXP_REG_IRQ_STAT1, &st) == ESP_OK && (st & 0x04);
+}
+void axp2101_pkey_long_clear(void)
+{
+    if (s_available) (void)axp_write(AXP_REG_IRQ_STAT1, 0x04);
+}
+/* PWRON > OFFLEVEL donanım kapatması: REG 0x27[3:2] = 11 (10 sn), REG 0x22 bit1 = 1 (veri sayfası V1.4 §6.5.4.3). */
+esp_err_t axp2101_pwron_hard_off_enable(void)
+{
+    if (!s_available) return ESP_ERR_INVALID_STATE;
+    uint8_t r27 = 0;
+    esp_err_t e = axp_read_u8(0x27, &r27);
+    if (e == ESP_OK) e = axp_write(0x27, (uint8_t)((r27 & ~0x0C) | 0x0C));   /* OFFLEVEL 10 sn, diğer bitler aynı */
+    if (e == ESP_OK) e = axp_set_bit(0x22, 0x02, true);
+    uint8_t r22 = 0; (void)axp_read_u8(0x22, &r22); (void)axp_read_u8(0x27, &r27);
+    ESP_LOGW(TAG, "PWRON donanim kapatmasi ACIK: REG22=0x%02X REG27=0x%02X (OFFLEVEL 10 sn) %s", r22, r27, esp_err_to_name(e));
+    return e;
+}
+
+/* 2026-12-05: PWRON kısa basış (REG 0x49 bit3, veri sayfası V1.4 §6.13.2.44); okuyup yalnız bu biti temizler. */
+void axp2101_power_reasons(uint8_t* on_src, uint8_t* off_src)
+{
+    *on_src = *off_src = 0;
+    if (!s_available) return;
+    (void)axp_read_u8(0x20, on_src);
+    (void)axp_read_u8(0x21, off_src);
+}
+
+bool axp2101_pkey_short_pressed(void)
+{
+    if (!s_available) return false;
+    uint8_t st = 0;
+    if (axp_read_u8(AXP_REG_IRQ_STAT1, &st) != ESP_OK || !(st & 0x08)) return false;
+    (void)axp_write(AXP_REG_IRQ_STAT1, 0x08);
+    return true;
+}
+
+bool axp2101_pkey_long_pressed(void)
+{
+    if (!s_available) return false;
+    uint8_t st = 0;
+    if (axp_read_u8(AXP_REG_IRQ_STAT1, &st) != ESP_OK) return false;
+    if (!(st & 0x04)) return false;
+    (void)axp_write(AXP_REG_IRQ_STAT1, 0x04);   /* yalnız bu biti temizle (1 yazarak) */
+    return true;
+}
 
 esp_err_t axp2101_soft_power_off(void)
 {

@@ -24,6 +24,8 @@ extern "C" {
 /** seconds 1-60, fs 100-4000 (16000'in böleni olmayan değerler en yakına yuvarlanır),
  *  channel 1-4. emit her satır için çağrılır. */
 esp_err_t mic_service_capture(int seconds, int fs, int channel, void (*emit)(const char*));
+/** 2026-12-06: ES7210 tam uyku (açılışta + her kayıttan sonra kendiliğinden). Yazılabildiyse true. */
+bool mic_service_codec_sleep(void);
 /** 48 kHz ikili yakalama: seconds 1-300, channel 1-4, bits 16|24, variant 0 normal | 3 HPF kapalı (kalp).
  *  USB'ye çerçeve basar (tools/mic_raw.py); emit yalnız başlangıç ve bitiş satırı için çağrılır. */
 esp_err_t mic_service_raw(int seconds, int channel, int bits, int variant, void (*emit)(const char*));
@@ -32,6 +34,10 @@ esp_err_t mic_service_raw(int seconds, int channel, int bits, int variant, void 
  *  mic_service_sd_list kayıt klasörünü listeler. Ayrıntı: mic_sd.h */
 esp_err_t mic_service_sdrec(int seconds, int channel, int bits, int variant, void (*emit)(const char*));
 esp_err_t mic_service_sd_list(void (*emit)(const char*));
+/** 2026-12-09 sesli not: 48 kHz (decim 1) ya da 16 kHz (decim 3) tek kanal int16 akışı. sink 10 ms parçalarla çağrılır; false dönerse kayıt durur.
+ *  *stop true olunca ya da max_s dolunca biter (çağıran görevi bloklar). gain 1-64 yazılım kazancı. */
+esp_err_t mic_service_stream(int channel, int gain, int decim, int max_s, volatile bool* stop,
+                             bool (*sink)(const int16_t* pcm, int n, void* ctx), void* ctx);
 /** 2026-11-09 kartta nabız: seconds (5-300) kayıt alır (USB akışı yok), 20-300 Hz zarf otokorelasyonu ile
  *  atım/dk + güven (r) yazar; to_sd ise WAV'ı da karta yazar; to_usb ise ham akış USB'ye de gider
  *  (tools/nar_nabiz.sh ile bilgisayarda MP3 + sonuç). Son sonuç: mic_service_last_bpm(). */
@@ -57,6 +63,8 @@ esp_err_t mic_service_clock_test(void (*emit)(const char*));
 /* Keyfi GPIO listesi için ped sürme + ayrım testi (`pad test 41 40 15 16`). I2C pinleri kilit altında
  * test edilip geri bağlanır; USB/flash/GSM UART/strap pinleri reddedilir. */
 esp_err_t mic_service_pad_test(const int* pins, int n, void (*emit)(const char*));
+/** Teshis: tek pedi secs sn boyunca level seviyesinde tutar (SDA/SCL ise I2C kilitlenip geri baglanir). */
+esp_err_t mic_service_pad_hold(int pin, int level, int secs, void (*emit)(const char*));
 
 #ifdef __cplusplus
 }

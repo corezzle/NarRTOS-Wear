@@ -15,7 +15,7 @@
 #include "i2c_bus.h"
 #include "../core/os_config.h"
 
-#include <driver/i2c.h>
+#include <driver/i2c_master.h>   /* 2026-12-05: yeni sürücü (eski driver/i2c.h kesme fırtınası, aşağıya bkz.) */
 #include <driver/gpio.h>
 #include <esp_rom_sys.h>
 #include <esp_log.h>
@@ -27,6 +27,84 @@ static const char* TAG = "I2CBus";
 #define I2C_TIMEOUT_MS  50
 
 static SemaphoreHandle_t s_mutex = NULL;
+
+/* 2026-12-05: ESKİ SÜRÜCÜDEN (driver/i2c.h) YENİSİNE GEÇİŞ.
+ * Pil testinde 20 dk'da 3 kez kesme bekçisi (INT WDT) çöküşü; çökme dökümü: çekirdek 0 eski sürücünün
+ * i2c_isr_handler_default kesmesinde dönüyor, güç görevi (çekirdek 1) AXP2101 okumasında bekliyor. Eski ISR,
+ * sürücü durumu READ/WRITE değilken gelen kesmeyi TEMİZLEMEDEN dönüyor ("Do nothing if there is no proper
+ * event") → seviye kesmesi sonsuz tekrar → çekirdek 0'ın tick kesmesi çalışamıyor → FreeRTOS tick sayacı
+ * (yalnız çekirdek 0 artırır) duruyor → çekirdek 1'deki görevin 50 ms zaman aşımı da hiç dolmuyor, kimse
+ * FSM'yi sıfırlayamıyor → 300 ms sonra INT WDT. Yeni sürücünün kesmesi her olayı temizliyor; zaman aşımında
+ * hat i2c_master_bus_reset ile kurtarılır. Cihaz tutamaçları adrese göre ilk kullanımda açılır. */
+static i2c_master_bus_handle_t s_bus = NULL;
+typedef struct { uint8_t addr; i2c_master_dev_handle_t h; } i2c_dev_slot_t;
+#define I2C_DEV_MAX 12
+static i2c_dev_slot_t s_dev[I2C_DEV_MAX];
+static int s_ndev = 0;
+
+static esp_err_t bus_create(void)
+{
+    i2c_master_bus_config_t bc = {};
+    bc.i2c_port          = I2C_NUM_0;
+    bc.sda_io_num        = (gpio_num_t)PIN_I2C_SDA;
+    bc.scl_io_num        = (gpio_num_t)PIN_I2C_SCL;
+    bc.clk_source        = I2C_CLK_SRC_DEFAULT;
+    bc.glitch_ignore_cnt = 7;
+    bc.intr_priority     = 0;
+    bc.trans_queue_depth = 0;              /* eşzamanlı (bloklayan) işlemler */
+    bc.flags.enable_internal_pullup = 1;
+    return i2c_new_master_bus(&bc, &s_bus);
+}
+
+static void bus_delete(void)
+{
+    for (int i = 0; i < s_ndev; i++) if (s_dev[i].h) i2c_master_bus_rm_device(s_dev[i].h);
+    s_ndev = 0;
+    if (s_bus) { i2c_del_master_bus(s_bus); s_bus = NULL; }
+}
+
+/* 2026-12-10 teshis: calisirken I2C hizi (i2c hiz <kHz>); cihaz kayitlari silinir, yeni hizla yeniden eklenir. */
+static uint32_t s_hz = I2C_MASTER_FREQ_HZ;
+
+static i2c_master_dev_handle_t dev_get(uint8_t addr)
+{
+    if (!s_bus) return NULL;
+    for (int i = 0; i < s_ndev; i++) if (s_dev[i].addr == addr) return s_dev[i].h;
+    if (s_ndev >= I2C_DEV_MAX) return NULL;
+    i2c_device_config_t dc = {};
+    dc.dev_addr_length = I2C_ADDR_BIT_LEN_7;
+    dc.device_address  = addr;
+    dc.scl_speed_hz    = s_hz;
+    i2c_master_dev_handle_t h = NULL;
+    if (i2c_master_bus_add_device(s_bus, &dc, &h) != ESP_OK) return NULL;
+    s_dev[s_ndev].addr = addr; s_dev[s_ndev].h = h; s_ndev++;
+    return h;
+}
+
+/* İşlem sonrası: zaman aşımı / geçersiz durum → hattı 9 saat darbesiyle kurtar. */
+static esp_err_t after_xfer(esp_err_t r)
+{
+    if ((r == ESP_ERR_TIMEOUT || r == ESP_ERR_INVALID_STATE) && s_bus) {
+        static uint32_t s_resets = 0;
+        if ((s_resets++ % 50) == 0) ESP_LOGW(TAG, "I2C %s, hat sifirlaniyor (%lu. kez)", esp_err_to_name(r), (unsigned long)s_resets);
+        i2c_master_bus_reset(s_bus);
+    }
+    return r;
+}
+
+static esp_err_t xfer_rd(uint8_t addr, const uint8_t* w, size_t wl, uint8_t* r, size_t rl, int to_ms)
+{
+    i2c_master_dev_handle_t h = dev_get(addr);
+    if (!h) return ESP_ERR_INVALID_STATE;
+    return after_xfer(i2c_master_transmit_receive(h, w, wl, r, rl, to_ms));
+}
+
+static esp_err_t xfer_wr(uint8_t addr, const uint8_t* w, size_t wl, int to_ms)
+{
+    i2c_master_dev_handle_t h = dev_get(addr);
+    if (!h) return ESP_ERR_INVALID_STATE;
+    return after_xfer(i2c_master_transmit(h, w, wl, to_ms));
+}
 
 // ─── i2c_bus_init ─────────────────────────────────────────────────────────────
 
@@ -68,7 +146,6 @@ static void i2c_bus_recover(void)
 }
 
 
-#ifndef BOARD_VARIANT_LCD128
 /* ─── PMIC kör yazma (Session 46s) ────────────────────────────────────────────
  * Bazı NAR kartlarında AXP2101 açılışta LDO'ların bir kısmını (ALDO4 = IMU VDD) KAPALI
  * başlatıyor. Beslemesiz çip SDA/SCL'yi ~2.0 V'a kırpıyor; ESP32 bunu lojik-1 saymadığı
@@ -149,7 +226,6 @@ static void pmic_blind_enable_ldos(int deneme)
     gpio_reset_pin(sda); gpio_reset_pin(scl);
     vTaskDelay(pdMS_TO_TICKS(300));                  /* raylar otursun, hat yükselsin */
 }
-#endif
 
 esp_err_t i2c_bus_init(void)
 {
@@ -158,62 +234,54 @@ esp_err_t i2c_bus_init(void)
 
     i2c_bus_recover();
 
-    i2c_config_t cfg = {
-        .mode             = I2C_MODE_MASTER,
-        .sda_io_num       = PIN_I2C_SDA,
-        .scl_io_num       = PIN_I2C_SCL,
-        .sda_pullup_en    = GPIO_PULLUP_ENABLE,
-        .scl_pullup_en    = GPIO_PULLUP_ENABLE,
-        .master = {
-            .clk_speed    = I2C_MASTER_FREQ_HZ,
-        },
-        .clk_flags        = 0,
-    };
-
-    esp_err_t ret = i2c_param_config(I2C_NUM_0, &cfg);
+    esp_err_t ret = bus_create();
     if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "i2c_param_config failed: %s", esp_err_to_name(ret));
+        ESP_LOGE(TAG, "i2c_new_master_bus failed: %s", esp_err_to_name(ret));
         return ret;
     }
+    /* Yeni sürücü NACK'te hata satırı basar; adres taraması/olmayan cihazda kanalı boğmasın */
+    esp_log_level_set("i2c.master", ESP_LOG_NONE);
 
-    ret = i2c_driver_install(I2C_NUM_0, I2C_MODE_MASTER, 0, 0, 0);
-    if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "i2c_driver_install failed: %s", esp_err_to_name(ret));
-        return ret;
-    }
-
-
-#ifndef BOARD_VARIANT_LCD128
     /* PMIC cevap vermiyorsa hat kırpılmış olabilir → LDO'ları körlemesine aç, sürücüyü yeniden kur */
     {
         uint8_t reg = 0x03, id = 0;
-        if (i2c_master_write_read_device(I2C_NUM_0, 0x34, &reg, 1, &id, 1, pdMS_TO_TICKS(50)) != ESP_OK) {
+        if (xfer_rd(0x34, &reg, 1, &id, 1, 50) != ESP_OK) {
             ESP_LOGW(TAG, "PMIC cevap vermiyor — hat kirpilmis olabilir, LDO'lar korlemesine aciliyor (push-pull, 0x92=1C 0x90=FF)");
             bool ok = false;
             for (int d = 1; d <= 8 && !ok; d++) {
-                i2c_driver_delete(I2C_NUM_0);
+                bus_delete();
                 pmic_blind_enable_ldos(d);
-                i2c_param_config(I2C_NUM_0, &cfg);
-                i2c_driver_install(I2C_NUM_0, I2C_MODE_MASTER, 0, 0, 0);
-                ok = i2c_master_write_read_device(I2C_NUM_0, 0x34, &reg, 1, &id, 1, pdMS_TO_TICKS(50)) == ESP_OK;
+                bus_create();
+                ok = xfer_rd(0x34, &reg, 1, &id, 1, 50) == ESP_OK;
                 ESP_LOGW(TAG, "kor yazma %d sonrasi PMIC: %s", d, ok ? "CEVAP VERIYOR (hat kurtarildi)" : "hala cevap yok");
             }
         }
     }
-#endif
 
     ESP_LOGI(TAG, "I2C bus init OK (SDA=%d, SCL=%d, %dkHz)",
         PIN_I2C_SDA, PIN_I2C_SCL, I2C_MASTER_FREQ_HZ / 1000);
     return ESP_OK;
 }
 
+void i2c_bus_set_speed_hz(uint32_t hz)
+{
+    if (hz < 10000) hz = 10000;
+    if (hz > 1000000) hz = 1000000;
+    xSemaphoreTake(s_mutex, portMAX_DELAY);
+    for (int i = 0; i < s_ndev; i++) if (s_dev[i].h) i2c_master_bus_rm_device(s_dev[i].h);
+    s_ndev = 0;
+    s_hz = hz;
+    xSemaphoreGive(s_mutex);
+}
+
+uint32_t i2c_bus_get_speed_hz(void) { return s_hz; }
+
 // ─── i2c_bus_write ───────────────────────────────────────────────────────────
 
 esp_err_t i2c_bus_write(uint8_t addr, const uint8_t* data, size_t len)
 {
     xSemaphoreTake(s_mutex, portMAX_DELAY);
-    esp_err_t ret = i2c_master_write_to_device(
-        I2C_NUM_0, addr, data, len, pdMS_TO_TICKS(I2C_TIMEOUT_MS));
+    esp_err_t ret = xfer_wr(addr, data, len, I2C_TIMEOUT_MS);
     xSemaphoreGive(s_mutex);
     return ret;
 }
@@ -223,8 +291,7 @@ esp_err_t i2c_bus_write(uint8_t addr, const uint8_t* data, size_t len)
 esp_err_t i2c_bus_read_reg(uint8_t addr, uint8_t reg, uint8_t* out_buf, size_t len)
 {
     xSemaphoreTake(s_mutex, portMAX_DELAY);
-    esp_err_t ret = i2c_master_write_read_device(
-        I2C_NUM_0, addr, &reg, 1, out_buf, len, pdMS_TO_TICKS(I2C_TIMEOUT_MS));
+    esp_err_t ret = xfer_rd(addr, &reg, 1, out_buf, len, I2C_TIMEOUT_MS);
     xSemaphoreGive(s_mutex);
     return ret;
 }
@@ -244,14 +311,12 @@ esp_err_t i2c_bus_rmw_reg(uint8_t addr, uint8_t reg, uint8_t mask, uint8_t value
     xSemaphoreTake(s_mutex, portMAX_DELAY);
 
     uint8_t cur = 0;
-    esp_err_t ret = i2c_master_write_read_device(
-        I2C_NUM_0, addr, &reg, 1, &cur, 1, pdMS_TO_TICKS(I2C_TIMEOUT_MS));
+    esp_err_t ret = xfer_rd(addr, &reg, 1, &cur, 1, I2C_TIMEOUT_MS);
 
     if (ret == ESP_OK) {
         cur = (cur & ~mask) | (value & mask);
         uint8_t buf[2] = { reg, cur };
-        ret = i2c_master_write_to_device(
-            I2C_NUM_0, addr, buf, sizeof(buf), pdMS_TO_TICKS(I2C_TIMEOUT_MS));
+        ret = xfer_wr(addr, buf, sizeof(buf), I2C_TIMEOUT_MS);
     }
 
     xSemaphoreGive(s_mutex);
@@ -265,6 +330,7 @@ void i2c_bus_unlock(void) { if (s_mutex) xSemaphoreGive(s_mutex); }
 
 esp_err_t i2c_bus_reattach_pins(void)
 {
-    return i2c_set_pin(I2C_NUM_0, PIN_I2C_SDA, PIN_I2C_SCL,
-                       GPIO_PULLUP_ENABLE, GPIO_PULLUP_ENABLE, I2C_MODE_MASTER);
+    /* Yeni sürücüde pin yeniden bağlama yok: hat silinip yeniden kurulur (çağıran i2c_bus_lock tutar). */
+    bus_delete();
+    return bus_create();
 }

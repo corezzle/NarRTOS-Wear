@@ -337,3 +337,23 @@ bool time_service_sync_from_ntp(uint32_t timeout_ms)
     ESP_LOGW(TAG, "NTP sync timeout (%ums) — daemon still running in background", (unsigned)timeout_ms);
     return false;
 }
+
+
+/* 2026-12-05: iPhone Current Time Service (Bluetooth) ile saat eşitleme — Wi-Fi/NTP gerekmez.
+ * CTS yerel saat verir; saat dilimi sabit TRT (UTC+3), mktime bununla epoch'a çevirir. */
+void time_service_set_from_phone(const struct tm* local)
+{
+    if (!local) return;
+    struct tm t = *local;
+    t.tm_isdst = 0;
+    time_t epoch = mktime(&t);
+    if (epoch < 1700000000) { ESP_LOGW(TAG, "telefon saati gecersiz, yok sayildi"); return; }
+    struct timeval tv = { .tv_sec = epoch, .tv_usec = 0 };
+    settimeofday(&tv, NULL);
+    struct tm ti; localtime_r(&epoch, &ti);
+    (void)pcf85063_set_time(&ti);
+    persist_time_to_nvs(epoch);
+    s_ntp_synced = true;
+    ESP_LOGI(TAG, "Saat telefondan (CTS): %04d-%02d-%02d %02d:%02d:%02d",
+             ti.tm_year + 1900, ti.tm_mon + 1, ti.tm_mday, ti.tm_hour, ti.tm_min, ti.tm_sec);
+}

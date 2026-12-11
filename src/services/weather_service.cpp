@@ -1,38 +1,33 @@
 /**
  * @file weather_service.cpp
- * @brief IP geolocation (ip-api.com) + Open-Meteo, çoklu şehir.
+ * @brief Hava durumu: telefondan (BLE) gelen veri, çoklu şehir önbelleği.
  *
- * Tasarım notları (RAM'i az kullan, donmaları engelle):
- *   - Tek görev, Core 1, 6KB stack. UI/sensor task'larına dokunmaz.
- *   - HTTP stream event_handler içinde 2KB stack buffer; dinamik alloc yok.
- *   - JSON "parse" yerine hedef anahtarların etrafındaki substring'i strtof/
- *     strtol ile çıkarıyoruz. cJSON bağımlılığı yok.
- *   - İlk başarılı fetch sonrası lat/lon/city NVS'e yazılır → sonraki tüm
- *     çekimler ip-api.com'u atlar, yalnızca Open-Meteo'ya gider.
+ * 2026-12-06 (kullanıcı kararı): saatte hava yalnız eşlik uygulamasından gelir
+ * (BLE "weather set/ext"; veri eskiyince "@WX?" ile istenir). Wi-Fi üzerinden
+ * ip-api.com + Open-Meteo çekme yolu (HTTP görevi) silindi.
  *
  * Çoklu şehir (2026-05-05):
- *   - s_cities[] dizisi: Auto + Ankara + Izmir. Auto'nun lat/lon'u IP'den
- *     gelir; diğerleri hardcoded.
+ *   - s_cities[] dizisi: Auto (telefonun konumu) + sabit şehirler.
  *   - Her şehir kendi weather_data_t snapshot'ına ve NVS blob cache'ine sahip.
  *   - "Primary" idx (kullanıcının seçtiği) NVS'te kalıcı; UI bunu sorar.
- *   - Fetch loop her tick'te 3 şehri sırayla çeker.
  */
 
 #include "weather_service.h"
-#include "wifi_service.h"
 #include "time_service.h"
 #include "../core/event_bus.h"
+#include "ble_cmd_service.h"
+#include <esp_timer.h>
 
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <freertos/semphr.h>
 
-#include <esp_http_client.h>
 #include <esp_log.h>
 #include <esp_err.h>
 #include <nvs.h>
 
 #include <string.h>
+#include <strings.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <time.h>
@@ -40,9 +35,6 @@
 
 static const char* TAG = "WeatherSvc";
 
-#define WEATHER_REFRESH_S   (15 * 60)   // 15 dakika
-#define HTTP_BUF_SZ         3072      /* daily bloğu eklendi → ~2.4 KB cevap */
-#define URL_BUF_SZ          384       /* current+daily parametreleri ile ~290 byte */
 #define NVS_NAMESPACE       "weather"
 /* Auto şehir lokasyonu (legacy key isimleri korunuyor → eski cihazlar boot'ta
  * cache'lerini kaybetmesin). */
@@ -52,9 +44,9 @@ static const char* TAG = "WeatherSvc";
 /* Per-city weather snapshot blob — index'li ("data0", "data1", "data2"). Eski
  * "data" key'i de Auto için fallback olarak okunuyor (boot uyumluluğu). */
 #define NVS_KEY_DATA_LEGACY "data"
-#define NVS_KEY_DATA_FMT    "data%d"
+#define NVS_KEY_DATA_FMT    "c%d"   /* 2026-12-06: şehir sırası değişti (İstanbul eklendi), eski "data%d" okunmaz */
 /* Aktif (primary) şehir idx'i — kullanıcının liste menüsünden seçtiği. */
-#define NVS_KEY_PRIMARY     "primary"
+#define NVS_KEY_PRIMARY     "pri3"  /* 2026-12-06: varsayılan telefonun konumu (My Location), yedek İstanbul */
 
 // ─── Çoklu şehir state ────────────────────────────────────────────────────────
 
@@ -62,25 +54,32 @@ typedef struct {
     char            name[32];   /* Görünür ad (UI). Auto için IP detect; sabit cities için sabit. */
     float           lat;
     float           lon;
-    bool            valid_loc;  /* Auto için: ip-api başarılı mı? Sabit cities için: hep true. */
+    bool            valid_loc;  /* Auto için: konum NVS'te var mı? Sabit cities için: hep true. */
     weather_data_t  snapshot;   /* Son başarılı fetch sonucu */
 } weather_city_t;
 
 static bool              s_initialized = false;
 static SemaphoreHandle_t s_mutex       = nullptr;
-static TaskHandle_t      s_task_handle = nullptr;
 static weather_city_t    s_cities[WEATHER_CITY_COUNT];
 static int               s_primary_idx = WEATHER_CITY_AUTO;
 
 static void cities_init_defaults(void)
 {
     /* Auto şehir — lat/lon NVS'ten veya IP detect'ten dolacak */
-    strncpy(s_cities[WEATHER_CITY_AUTO].name, "Sehir",
+    strncpy(s_cities[WEATHER_CITY_AUTO].name, "My Location",
             sizeof(s_cities[WEATHER_CITY_AUTO].name) - 1);
     s_cities[WEATHER_CITY_AUTO].lat = NAN;
     s_cities[WEATHER_CITY_AUTO].lon = NAN;
     s_cities[WEATHER_CITY_AUTO].valid_loc = false;
     memset(&s_cities[WEATHER_CITY_AUTO].snapshot, 0, sizeof(weather_data_t));
+
+    /* Istanbul — merkez */
+    strncpy(s_cities[WEATHER_CITY_ISTANBUL].name, "Istanbul", sizeof(s_cities[WEATHER_CITY_ISTANBUL].name) - 1);
+    s_cities[WEATHER_CITY_ISTANBUL].lat = 41.0082f;
+    s_cities[WEATHER_CITY_ISTANBUL].lon = 28.9784f;
+    s_cities[WEATHER_CITY_ISTANBUL].valid_loc = true;
+    memset(&s_cities[WEATHER_CITY_ISTANBUL].snapshot, 0, sizeof(weather_data_t));
+    strncpy(s_cities[WEATHER_CITY_ISTANBUL].snapshot.city, "Istanbul", sizeof(s_cities[WEATHER_CITY_ISTANBUL].snapshot.city) - 1);
 
     /* Ankara — center coordinates */
     strncpy(s_cities[WEATHER_CITY_ANKARA].name, "Ankara",
@@ -101,47 +100,6 @@ static void cities_init_defaults(void)
     memset(&s_cities[WEATHER_CITY_IZMIR].snapshot, 0, sizeof(weather_data_t));
     strncpy(s_cities[WEATHER_CITY_IZMIR].snapshot.city, "Izmir",
             sizeof(s_cities[WEATHER_CITY_IZMIR].snapshot.city) - 1);
-}
-
-// ─── Small helpers ───────────────────────────────────────────────────────────
-
-/** Extract a float that follows `key` in @p json. Returns NAN on failure.
- *  '[' de skiplanır → daily array değerleri ("temperature_2m_max":[16.5]) için. */
-static float extract_float(const char* json, const char* key)
-{
-    const char* p = strstr(json, key);
-    if (!p) return NAN;
-    p += strlen(key);
-    while (*p && (*p == ':' || *p == ' ' || *p == '"' ||
-                  *p == '\t' || *p == '[')) ++p;
-    return strtof(p, NULL);
-}
-
-/** Extract an integer that follows `key` in @p json. Returns @p def on failure. */
-static int extract_int(const char* json, const char* key, int def)
-{
-    const char* p = strstr(json, key);
-    if (!p) return def;
-    p += strlen(key);
-    while (*p && (*p == ':' || *p == ' ' || *p == '"' ||
-                  *p == '\t' || *p == '[')) ++p;
-    return (int)strtol(p, NULL, 10);
-}
-
-/** Extract a quoted string that follows `key`. Copies up to outsz-1 bytes. */
-static bool extract_string(const char* json, const char* key,
-                           char* out, size_t outsz)
-{
-    const char* p = strstr(json, key);
-    if (!p) return false;
-    p += strlen(key);
-    while (*p && *p != '"') ++p;
-    if (*p != '"') return false;
-    ++p;
-    size_t i = 0;
-    while (*p && *p != '"' && i + 1 < outsz) out[i++] = *p++;
-    out[i] = '\0';
-    return i > 0;
 }
 
 // ─── NVS cache ───────────────────────────────────────────────────────────────
@@ -208,19 +166,6 @@ static void cache_load(void)
              s_primary_idx, s_cities[s_primary_idx].name);
 }
 
-static void cache_save_location_auto(void)
-{
-    nvs_handle_t h;
-    if (nvs_open(NVS_NAMESPACE, NVS_READWRITE, &h) != ESP_OK) return;
-    nvs_set_blob(h, NVS_KEY_LAT, &s_cities[WEATHER_CITY_AUTO].lat,
-                 sizeof(s_cities[WEATHER_CITY_AUTO].lat));
-    nvs_set_blob(h, NVS_KEY_LON, &s_cities[WEATHER_CITY_AUTO].lon,
-                 sizeof(s_cities[WEATHER_CITY_AUTO].lon));
-    nvs_set_str(h, NVS_KEY_CITY, s_cities[WEATHER_CITY_AUTO].name);
-    nvs_commit(h);
-    nvs_close(h);
-}
-
 /* Bir şehrin tam snapshot'ını NVS'e yaz. Her başarılı fetch sonrası çağrılır.
  * Endurance: 15 dakikada bir × 3 şehir = 12 yazma/watch → günde 288 → yılda
  * ~105K. NVS partition'ında wear-leveling ile 600K toplam → ~5.7 yıl/key,
@@ -247,288 +192,6 @@ static void cache_save_primary(void)
     nvs_close(h);
 }
 
-// ─── HTTP GET into caller-provided buffer ────────────────────────────────────
-
-typedef struct {
-    char*   buf;
-    size_t  cap;
-    size_t  len;
-} http_ctx_t;
-
-static esp_err_t http_event_cb(esp_http_client_event_t* evt)
-{
-    if (evt->event_id != HTTP_EVENT_ON_DATA) return ESP_OK;
-    http_ctx_t* ctx = (http_ctx_t*)evt->user_data;
-    if (!ctx || !ctx->buf) return ESP_OK;
-    size_t rem = (ctx->cap > ctx->len + 1) ? (ctx->cap - ctx->len - 1) : 0;
-    if (rem == 0) return ESP_OK;   // buffer dolu, gerisini drop et
-    size_t copy = (size_t)evt->data_len;
-    if (copy > rem) copy = rem;
-    memcpy(ctx->buf + ctx->len, evt->data, copy);
-    ctx->len += copy;
-    ctx->buf[ctx->len] = '\0';
-    return ESP_OK;
-}
-
-/** Blocking HTTP GET. @p buf doldurulur, NUL-terminated. */
-static esp_err_t http_get(const char* url, char* buf, size_t bufsz,
-                          int timeout_ms)
-{
-    http_ctx_t ctx = { buf, bufsz, 0 };
-    buf[0] = '\0';
-
-    esp_http_client_config_t cfg = {};
-    cfg.url = url;
-    cfg.timeout_ms = timeout_ms;
-    cfg.event_handler = http_event_cb;
-    cfg.user_data = &ctx;
-    cfg.disable_auto_redirect = false;
-    cfg.buffer_size = 1024;
-
-    esp_http_client_handle_t h = esp_http_client_init(&cfg);
-    if (!h) return ESP_FAIL;
-
-    esp_err_t err = esp_http_client_perform(h);
-    int status = esp_http_client_get_status_code(h);
-    esp_http_client_cleanup(h);
-
-    if (err != ESP_OK) {
-        ESP_LOGW(TAG, "HTTP fail: %s", esp_err_to_name(err));
-        return err;
-    }
-    if (status < 200 || status >= 300) {
-        ESP_LOGW(TAG, "HTTP status %d for %s", status, url);
-        return ESP_FAIL;
-    }
-    return ESP_OK;
-}
-
-// ─── ip-api.com geolocation (yalnız Auto için) ───────────────────────────────
-
-static esp_err_t fetch_location_auto(char* buf, size_t bufsz)
-{
-    // Ücretsiz, kayıt gerektirmeyen endpoint. JSON kısaltılmış fields ile
-    // paketi küçük tutuyoruz.
-    const char* url = "http://ip-api.com/json/?fields=status,city,lat,lon";
-    esp_err_t err = http_get(url, buf, bufsz, 6000);
-    if (err != ESP_OK) return err;
-
-    // status "success" mu?
-    if (!strstr(buf, "\"success\"")) {
-        ESP_LOGW(TAG, "ip-api status not success");
-        return ESP_FAIL;
-    }
-    float lat = extract_float(buf, "\"lat\"");
-    float lon = extract_float(buf, "\"lon\"");
-    if (isnan(lat) || isnan(lon)) return ESP_FAIL;
-
-    weather_city_t* a = &s_cities[WEATHER_CITY_AUTO];
-    a->lat = lat;
-    a->lon = lon;
-    a->valid_loc = true;
-    extract_string(buf, "\"city\"", a->name, sizeof(a->name));
-    /* Snapshot.city'yi de güncelle ki eski snapshot'taki ad değişmiş olsun */
-    strncpy(a->snapshot.city, a->name, sizeof(a->snapshot.city) - 1);
-    a->snapshot.city[sizeof(a->snapshot.city) - 1] = '\0';
-    cache_save_location_auto();
-    ESP_LOGI(TAG, "Geolocation: %.3f,%.3f (%s)", a->lat, a->lon, a->name);
-    return ESP_OK;
-}
-
-// ─── Open-Meteo current weather (per city) ──────────────────────────────────
-
-static esp_err_t fetch_weather_for(int idx, char* buf, size_t bufsz)
-{
-    if (idx < 0 || idx >= WEATHER_CITY_COUNT) return ESP_FAIL;
-    weather_city_t* c = &s_cities[idx];
-    if (!c->valid_loc || isnan(c->lat) || isnan(c->lon)) return ESP_FAIL;
-
-    char url[URL_BUF_SZ];
-    /* Tek istekle hem `current` (anlık) hem de `daily` (gün hi/lo + UV)
-     * çekiyoruz. URL_BUF_SZ = 384 — şu an ~290 byte, sınır içi. */
-    snprintf(url, sizeof(url),
-             "http://api.open-meteo.com/v1/forecast"
-             "?latitude=%.4f&longitude=%.4f"
-             "&current=weather_code,temperature_2m,relative_humidity_2m,"
-             "is_day,wind_speed_10m,wind_direction_10m,wind_gusts_10m,"
-             "precipitation"
-             "&daily=temperature_2m_max,temperature_2m_min,uv_index_max"
-             "&forecast_days=1&timezone=auto",
-             c->lat, c->lon);
-
-    esp_err_t err = http_get(url, buf, bufsz, 8000);
-    if (err != ESP_OK) return err;
-
-    // DİKKAT: Open-Meteo cevabında "current_units" bloğu "current"'dan önce
-    // geliyor ve aynı alan adlarını string değerlerle içeriyor
-    // (ör: "weather_code":"wmo code", "is_day":""). strstr ilk eşleşmeyi
-    // yakalıyor → yanlış sayısal değerler okunuyordu. Çözüm: parse'ı
-    // "current":{ bloğunun başlangıcından itibaren yap.
-    const char* scan = strstr(buf, "\"current\":{");
-    if (!scan) {
-        scan = buf;
-        ESP_LOGW(TAG, "\"current\":{ not found — fallback parse");
-    }
-
-    int   wmo        = extract_int(scan, "\"weather_code\"", -1);
-    float temp       = extract_float(scan, "\"temperature_2m\"");
-    int   humidity   = extract_int(scan, "\"relative_humidity_2m\"", -1);
-    int   is_day     = extract_int(scan, "\"is_day\"", 1);
-    float wind_speed = extract_float(scan, "\"wind_speed_10m\"");      /* km/h */
-    int   wind_dir   = extract_int(scan, "\"wind_direction_10m\"", 0); /* deg  */
-    float wind_gusts = extract_float(scan, "\"wind_gusts_10m\"");      /* km/h */
-    float precip     = extract_float(scan, "\"precipitation\"");       /* mm   */
-
-    /* Daily (hi/lo + UV) — "daily":{ bloğunun başından parse'la */
-    const char* dscan = strstr(buf, "\"daily\":{");
-    if (!dscan) dscan = buf;
-    float t_max = extract_float(dscan, "\"temperature_2m_max\"");
-    float t_min = extract_float(dscan, "\"temperature_2m_min\"");
-    float uv    = extract_float(dscan, "\"uv_index_max\"");
-
-    if (wmo < 0) {
-        ESP_LOGW(TAG, "Open-Meteo parse failed for %s (first 160B): %.160s",
-                 c->name, buf);
-        return ESP_FAIL;
-    }
-
-    bool night = (is_day == 0);
-    weather_condition_t cond = weather_icon_from_wmo(wmo, night);
-
-    /* Apple/IBM "fırtına" ikonunu taklit et — eski mantık aynen korundu. */
-    bool has_precip = !isnan(precip) && precip >= 0.3f;
-    bool has_storm  = (!isnan(wind_gusts) && wind_gusts >= 40.0f) ||
-                      (!isnan(precip) && precip >= 1.0f &&
-                       !isnan(wind_gusts) && wind_gusts >= 25.0f);
-
-    if (has_storm && cond != WEATHER_SNOW) {
-        cond = WEATHER_THUNDER;
-    } else if (has_precip &&
-               (cond == WEATHER_CLEAR || cond == WEATHER_NIGHT_CLEAR ||
-                cond == WEATHER_PARTLY_CLOUDY ||
-                cond == WEATHER_NIGHT_CLOUDY ||
-                cond == WEATHER_CLOUDY || cond == WEATHER_FOG)) {
-        cond = WEATHER_RAIN;
-    }
-
-    xSemaphoreTake(s_mutex, portMAX_DELAY);
-    weather_data_t* d = &c->snapshot;
-    d->condition    = cond;
-    d->wmo_code     = wmo;
-    d->temperature  = isnan(temp)   ? 0.0f : temp;
-    d->temp_max     = isnan(t_max)  ? 0.0f : t_max;
-    d->temp_min     = isnan(t_min)  ? 0.0f : t_min;
-    d->humidity     = (humidity < 0 || humidity > 100) ? 0 : humidity;
-    d->wind_speed   = isnan(wind_speed) ? 0.0f : wind_speed;
-    d->wind_dir     = ((wind_dir % 360) + 360) % 360;
-    d->uv_index     = isnan(uv)     ? 0.0f : uv;
-    d->is_night     = night;
-    d->valid        = true;
-    d->updated_at_s = (uint32_t)time(NULL);
-    strncpy(d->city, c->name, sizeof(d->city) - 1);
-    d->city[sizeof(d->city) - 1] = '\0';
-    xSemaphoreGive(s_mutex);
-
-    static const char* const COND_NAME[] = {
-        "UNKNOWN", "CLEAR", "PARTLY_CLOUDY", "CLOUDY", "FOG",
-        "RAIN", "SNOW", "THUNDER", "NIGHT_CLEAR", "NIGHT_CLOUDY"
-    };
-    const char* cname = ((int)cond < (int)(sizeof(COND_NAME)/sizeof(COND_NAME[0])))
-                            ? COND_NAME[(int)cond] : "?";
-    ESP_LOGI(TAG, "Weather %s: wmo=%d temp=%.1f°C → %s",
-             c->name, wmo, temp, cname);
-
-    cache_save_snapshot(idx);
-
-    /* Her şehir fetch'inde EVENT_WEATHER_UPDATE publish — overlay açıkken
-     * card'lar reaktif güncellensin. Payload: low byte = condition, high byte =
-     * city idx. Eski dinleyiciler (update_ui_from_snapshot) low byte'a bakıp
-     * primary olmayan event'leri de dinleseler bile sadece primary verisini
-     * yeniden çiziyorlar (idempotent), problem değil. */
-    uint32_t payload = ((uint32_t)idx << 16) | (uint32_t)cond;
-    event_bus_publish(EVENT_WEATHER_UPDATE, payload);
-    return ESP_OK;
-}
-
-// ─── Main task ───────────────────────────────────────────────────────────────
-
-static void weather_task(void* /*arg*/)
-{
-    ESP_LOGI(TAG, "Weather task started");
-
-    cache_load();
-    /* Primary'nin cached snapshot'ı varsa UI'ye haber ver — boot'ta widget
-     * "Loading"de takılmasın. */
-    if (s_cities[s_primary_idx].snapshot.valid) {
-        event_bus_publish(EVENT_WEATHER_UPDATE,
-                          (uint32_t)s_cities[s_primary_idx].snapshot.condition);
-    }
-
-    char* buf = (char*)malloc(HTTP_BUF_SZ);
-    if (!buf) {
-        ESP_LOGE(TAG, "Out of memory for HTTP buffer");
-        vTaskDelete(NULL);
-        return;
-    }
-
-    while (!wifi_service_is_connected()) {
-        vTaskDelay(pdMS_TO_TICKS(3000));
-    }
-    vTaskDelay(pdMS_TO_TICKS(2000));
-
-    while (true) {
-        bool any_failed = false;
-        bool all_have_data = true;
-
-        if (wifi_service_is_connected()) {
-            /* Auto'nun lokasyonu yoksa önce ip-api */
-            if (!s_cities[WEATHER_CITY_AUTO].valid_loc) {
-                if (fetch_location_auto(buf, HTTP_BUF_SZ) != ESP_OK) {
-                    ESP_LOGW(TAG, "Geolocation failed — retry 30s");
-                    ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(30000));
-                    continue;
-                }
-            }
-            /* Tüm şehirleri sırayla çek. Primary önce — kullanıcı en hızlı
-             * şekilde aktif şehrin tazesini görsün. */
-            int order[WEATHER_CITY_COUNT];
-            order[0] = s_primary_idx;
-            int k = 1;
-            for (int i = 0; i < WEATHER_CITY_COUNT; i++) {
-                if (i == s_primary_idx) continue;
-                order[k++] = i;
-            }
-            for (int j = 0; j < WEATHER_CITY_COUNT; j++) {
-                int idx = order[j];
-                esp_err_t e = fetch_weather_for(idx, buf, HTTP_BUF_SZ);
-                if (e != ESP_OK) {
-                    ESP_LOGW(TAG, "Fetch fail for %s — will retry",
-                             s_cities[idx].name);
-                    any_failed = true;
-                }
-                /* Open-Meteo free tier: nazik davran, kısa bir buffer */
-                vTaskDelay(pdMS_TO_TICKS(200));
-            }
-
-            for (int i = 0; i < WEATHER_CITY_COUNT; i++) {
-                if (!s_cities[i].snapshot.valid) all_have_data = false;
-            }
-        } else {
-            ESP_LOGD(TAG, "Wi-Fi down, waiting...");
-            all_have_data = false;
-        }
-
-        /* Adaptive sleep:
-         *   - Tüm şehirler valid: 15 dakika uyu (sebepsiz fetch yapma).
-         *   - Bazı şehirler fail veya hiç fetch edilmemiş: 30 saniye uyu, retry.
-         * refresh_now / set_primary_idx istediği an erken uyandırır. */
-        uint32_t sleep_ms = (all_have_data && !any_failed)
-                                ? (WEATHER_REFRESH_S * 1000)
-                                : 30000;
-        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(sleep_ms));
-    }
-}
-
 // ─── Public API ──────────────────────────────────────────────────────────────
 
 void weather_service_init(void)
@@ -543,22 +206,41 @@ void weather_service_init(void)
 
     cities_init_defaults();
 
-    BaseType_t ok = xTaskCreatePinnedToCore(
-        weather_task,
-        "weather",
-        6144,                // 6KB stack (HTTP+TLS dışı ama malloc ile güvenli)
-        nullptr,
-        2,                   // UI/sensor/power task'larından düşük
-        &s_task_handle,
-        1                    // Core 1
-    );
-
-    if (ok != pdPASS) {
-        ESP_LOGE(TAG, "Task create failed");
-        return;
+    /* 2026-12-06: telefonun konumundan hava. Konum verisi 30 dk'dan eskiyse 5 dk'da bir eşlik uygulamasından
+     * iste ("@WX?" bildirimi); uygulama konumu alıp "weather set/ext" ile cevaplar. */
+    {
+        static esp_timer_handle_t s_ask = NULL;
+        const esp_timer_create_args_t a = {
+            .callback = [](void*) {
+                weather_data_t d;
+                xSemaphoreTake(s_mutex, portMAX_DELAY);
+                d = s_cities[WEATHER_CITY_AUTO].snapshot;
+                xSemaphoreGive(s_mutex);
+                const time_t now = time(NULL);
+                const bool old = !d.valid || now < 1700000000 || (int64_t)now - (int64_t)d.updated_at_s > 30 * 60;
+                if (old && ble_cmd_push("@WX?")) ESP_LOGI(TAG, "telefondan hava istendi");
+            },
+            .arg = NULL, .dispatch_method = ESP_TIMER_TASK, .name = "wx_ask", .skip_unhandled_events = true};
+        if (!s_ask && esp_timer_create(&a, &s_ask) == ESP_OK) esp_timer_start_periodic(s_ask, 5ULL * 60 * 1000000);
     }
+
+    /* Önbellek açılışta yüklenir (telefon verisi açılışta görünsün). */
+    cache_load();
+    if (s_cities[s_primary_idx].snapshot.valid)
+        event_bus_publish(EVENT_WEATHER_UPDATE, (uint32_t)s_cities[s_primary_idx].snapshot.condition);
     s_initialized = true;
     ESP_LOGI(TAG, "Weather service initialized");
+}
+
+/* 2026-12-06: eski veri gösterilmez (kullanıcı: "test verisi olmasın"). 3 saatten eski ya da zamanı bilinmeyen
+ * önbellek geçersiz sayılır; ekranlar "--" gösterir. Taze veri: iPhone eşlik uygulaması (BLE). */
+#define WEATHER_MAX_AGE_S (3 * 3600)
+static bool snapshot_fresh(const weather_data_t* d)
+{
+    const time_t now = time(NULL);
+    if (!d->valid || now < 1700000000 || d->updated_at_s == 0) return false;
+    const int64_t age = (int64_t)now - (int64_t)d->updated_at_s;
+    return age >= -600 && age < WEATHER_MAX_AGE_S;
 }
 
 bool weather_service_get(weather_data_t* out)
@@ -566,7 +248,18 @@ bool weather_service_get(weather_data_t* out)
     if (!out || !s_mutex) return false;
     xSemaphoreTake(s_mutex, portMAX_DELAY);
     *out = s_cities[s_primary_idx].snapshot;
-    bool valid = out->valid;
+    bool valid = snapshot_fresh(out);
+    /* Seçili şehir eskiyse ama telefondan/konumdan gelen "Auto" tazeyse onu göster (kullanıcının gerçek yeri) */
+    if (!valid && s_primary_idx != WEATHER_CITY_AUTO && snapshot_fresh(&s_cities[WEATHER_CITY_AUTO].snapshot)) {
+        *out = s_cities[WEATHER_CITY_AUTO].snapshot;
+        valid = true;
+    }
+    /* Konum seçili ama telefondan taze veri yoksa: İstanbul (telefon İstanbul'dayken doldurmuş olabilir) */
+    if (!valid && s_primary_idx == WEATHER_CITY_AUTO && snapshot_fresh(&s_cities[WEATHER_CITY_ISTANBUL].snapshot)) {
+        *out = s_cities[WEATHER_CITY_ISTANBUL].snapshot;
+        valid = true;
+    }
+    out->valid = valid;
     xSemaphoreGive(s_mutex);
     return valid;
 }
@@ -577,7 +270,8 @@ bool weather_service_get_city(int idx, weather_data_t* out)
     if (idx < 0 || idx >= WEATHER_CITY_COUNT) return false;
     xSemaphoreTake(s_mutex, portMAX_DELAY);
     *out = s_cities[idx].snapshot;
-    bool valid = out->valid;
+    bool valid = snapshot_fresh(out);
+    out->valid = valid;
     xSemaphoreGive(s_mutex);
     return valid;
 }
@@ -605,13 +299,12 @@ void weather_service_set_primary_idx(int idx)
         event_bus_publish(EVENT_WEATHER_UPDATE,
                           (uint32_t)s_cities[idx].snapshot.condition);
     }
-    /* Fetch task'i uyandır → seçilen şehir hemen tazelensin */
-    if (s_task_handle) xTaskNotifyGive(s_task_handle);
 }
 
 void weather_service_refresh_now(void)
 {
-    if (s_task_handle) xTaskNotifyGive(s_task_handle);
+    /* 2026-12-06 (kullanıcı): saatte hava yalnız telefondan (BLE "weather set/ext"); Wi-Fi'dan çekilmez. */
+    ble_cmd_push("@WX?");
 }
 
 // ─── WMO → kısa Türkçe açıklama (ASCII) ──────────────────────────────────────
@@ -648,4 +341,80 @@ const char* weather_desc_from_wmo(int wmo, bool is_night)
         case 99: return "Siddetli Firtina";
         default: return "Hava Durumu";
     }
+}
+
+
+/* 2026-12-05: eşlik uygulaması (iPhone) Bluetooth ile hava durumu yollar: "weather set ..." komutu.
+ * Wi-Fi gerekmez; veri "Auto" şehir yuvasına yazılır, şehir adı telefondan gelir. */
+/* Telefondan gelen şehir adı sabit bir şehre uyuyorsa ("Istanbul", "İstanbul", "Istanbul, TR") o kart da dolsun.
+ * Baş harf atlanır (İ/I farkı), küçük-büyük harf duyarsız. Bulunamazsa -1. */
+static int fixed_slot_for(const char* city)
+{
+    if (!city || !city[0]) return -1;
+    for (int i = 1; i < WEATHER_CITY_COUNT; i++) {
+        const char* tail = s_cities[i].name + 1;
+        const size_t n = strlen(tail);
+        for (const char* p = city; *p; p++)
+            if (strncasecmp(p, tail, n) == 0) return i;
+    }
+    return -1;
+}
+
+int weather_service_auto_fixed_slot(void)
+{
+    return fixed_slot_for(s_cities[WEATHER_CITY_AUTO].name);
+}
+
+void weather_service_set_from_phone(const char* city, int wmo, float temp, float tmax, float tmin,
+                                    int humidity, float wind, int wind_dir, float uv, bool is_day)
+{
+    if (!s_mutex) return;
+    weather_condition_t cond = weather_icon_from_wmo(wmo, !is_day);
+    xSemaphoreTake(s_mutex, portMAX_DELAY);
+    weather_city_t* c = &s_cities[WEATHER_CITY_AUTO];
+    if (city && city[0]) { strncpy(c->name, city, sizeof(c->name) - 1); c->name[sizeof(c->name) - 1] = 0; }
+    weather_data_t* d = &c->snapshot;
+    d->condition = cond; d->wmo_code = wmo; d->temperature = temp; d->temp_max = tmax; d->temp_min = tmin;
+    d->humidity = (humidity < 0 || humidity > 100) ? 0 : humidity; d->wind_speed = wind;
+    d->wind_dir = ((wind_dir % 360) + 360) % 360; d->uv_index = uv; d->is_night = !is_day; d->valid = true;
+    d->precip_prob = -1; d->cloud_cover = -1;   /* "weather ext" ayrıca gelir */
+    d->updated_at_s = (uint32_t)time(NULL);
+    strncpy(d->city, c->name, sizeof(d->city) - 1); d->city[sizeof(d->city) - 1] = 0;
+    const int slot = fixed_slot_for(c->name);
+    if (slot > 0) {
+        s_cities[slot].snapshot = *d;
+        strncpy(s_cities[slot].snapshot.city, s_cities[slot].name, sizeof(d->city) - 1);
+    }
+    xSemaphoreGive(s_mutex);
+    cache_save_snapshot(WEATHER_CITY_AUTO);
+    if (slot > 0) {
+        cache_save_snapshot(slot);
+        event_bus_publish(EVENT_WEATHER_UPDATE, ((uint32_t)slot << 16) | (uint32_t)cond);
+    }
+    ESP_LOGI(TAG, "Weather (telefon) %s: wmo=%d %.1f C", c->name, wmo, temp);
+    event_bus_publish(EVENT_WEATHER_UPDATE, ((uint32_t)WEATHER_CITY_AUTO << 16) | (uint32_t)cond);
+}
+
+/* 2026-12-06 Modular kadran (gün batımı): Auto şehrin konumu; bilinmiyorsa false. */
+bool weather_service_get_location(float* lat, float* lon)
+{
+    const weather_city_t* c = &s_cities[WEATHER_CITY_AUTO];
+    if (isnan(c->lat) || isnan(c->lon)) return false;
+    if (lat) *lat = c->lat;
+    if (lon) *lon = c->lon;
+    return true;
+}
+
+void weather_service_set_extra(int precip_prob, int cloud_cover)
+{
+    if (!s_mutex) return;
+    xSemaphoreTake(s_mutex, portMAX_DELAY);
+    weather_data_t* d = &s_cities[WEATHER_CITY_AUTO].snapshot;
+    d->precip_prob = (int8_t)((precip_prob < 0 || precip_prob > 100) ? -1 : precip_prob);
+    d->cloud_cover = (int8_t)((cloud_cover < 0 || cloud_cover > 100) ? -1 : cloud_cover);
+    const int slot = fixed_slot_for(s_cities[WEATHER_CITY_AUTO].name);
+    if (slot > 0) { s_cities[slot].snapshot.precip_prob = d->precip_prob; s_cities[slot].snapshot.cloud_cover = d->cloud_cover; }
+    xSemaphoreGive(s_mutex);
+    cache_save_snapshot(WEATHER_CITY_AUTO);
+    if (slot > 0) cache_save_snapshot(slot);
 }

@@ -25,20 +25,19 @@ Kardeş proje: [NarRTOS Drive](https://github.com/corezzle/NarRTOS-Drive) (ekran
 | **Çift çekirdekli görev mimarisi** | Arayüz çizimi ve sensör/servis işleri ayrı çekirdeklerde |
 | **Modüler uygulama çatısı** | Uygulamalar bir yaşam döngüsü arayüzüyle kaydolur (launcher, kadran, ayarlar, alarm, galeri, adım sayar, hava durumu, bildirimler, mağaza) |
 | **Olay tabanlı iletişim** | Hafif yayınla/abone ol veriyolu; servisler birbirini doğrudan çağırmaz |
-| **Board varyant sistemi** | Aynı kod tabanı farklı ekran/dokunmatik donanımında çalışır |
 | **Hazır servisler** | Güç (AXP2101), zaman (RTC+NTP), WiFi, BLE (ANCS bildirim aynalama), ses, IMU (ICM-42670 APEX), OTA, telemetri |
 | **Kablosuz güncelleme** | A/B partisyonlu OTA; manifest tabanlı sürüm yönetimi |
-| **Telemetri + konumlandırma** | GPS olmadan WiFi tabanlı konum; isteğe bağlı GPS ve ham CAN |
+| **Telemetri + konumlandırma** | GPS olmadan WiFi tabanlı konum; MQTT ile sunucuya bildirim |
 | **Komut arayüzü** | USB seri veya BLE üzerinden aynı metin komutları (`help`) |
 
 ## Desteklenen kartlar
 
 | PlatformIO ortamı | Donanım |
 |---|---|
-| `esp32s3_wearable` | ESP32-S3, 2.06" AMOLED 410×502 (CO5300), dokunmatik, AXP2101 PMIC |
-| `esp32s3_18inch` | ESP32-S3, 1.8" AMOLED (SH8601) |
-| `esp32s3_lcd128` | ESP32-S3, 1.28" yuvarlak LCD 240×240 (GC9A01A, CST816S) |
-| `nar_esp32s3` | NAR-ESP32S3 geliştirme kartı (ekransız; IMU, mikrofon, CAN, hücresel modül) |
+| `nar_esp32s3_saat` | NAR-ESP32S3R16: ESP32-S3R16V, 32 MB flash, 2.06" AMOLED 410×502 (CO5300), dokunmatik, AXP2101 PMIC |
+
+v0.3.0'dan itibaren yalnız bu kart desteklenir. Eski deneme kartları (2.06" AMOLED geliştirme
+kartı, 1.8" AMOLED, 1.28" yuvarlak LCD) için son sürüm **v0.2.0**'dır.
 
 Pin haritaları `src/core/os_config.h` ve `pin.md` içinde; yeni bir karta taşıma
 `docs/panel-content/06-hardware-and-board-variants.md` sayfasında anlatılıyor.
@@ -50,7 +49,7 @@ PlatformIO kuruluysa ve kart USB ile bağlıysa:
 ```bash
 git clone https://github.com/corezzle/NarRTOS-Wear.git
 cd NarRTOS-Wear
-pio run -e esp32s3_wearable -t upload
+pio run -e nar_esp32s3_saat -t upload
 pio device monitor
 ```
 

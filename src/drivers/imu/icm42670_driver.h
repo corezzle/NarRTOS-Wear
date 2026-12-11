@@ -82,6 +82,9 @@ esp_err_t icm42670_set_tilt_wait(uint8_t sel);                      // 0:0 s 1:2
 esp_err_t icm42670_set_smd_sensitivity(uint8_t sel);                // 0..7
 esp_err_t icm42670_set_ff_duration(uint8_t min_sel, uint8_t max_sel);
 esp_err_t icm42670_set_lowg(uint8_t peak_sel, uint8_t time_sel);
+/** Pedometre: genlik eşiği (0-15: 30 mg + 4 mg/adım) ve sayıma başlamak için art arda adım (0-15). */
+esp_err_t icm42670_set_ped(uint8_t amp_sel, uint8_t cnt_th);
+esp_err_t icm42670_get_ped(uint8_t* amp_sel, uint8_t* cnt_th);
 /** Derin uyku öncesi: accel LP + seçili APEX + WOM açık, DMP güç tasarrufu, status temizle.
  *  (icm42670_suspend'in tersi: çip uykuda çalışmaya devam eder, INT1 MCU'yu uyandırır.) */
 esp_err_t icm42670_arm_for_sleep(void);
@@ -95,6 +98,19 @@ esp_err_t icm42670_init(void);
 
 /** Read accelerometer + gyroscope data. */
 esp_err_t icm42670_read(icm42670_data_t* out);
+
+/** 2026-12-05 uyku kaydı (NAR_SLEEP_LOG): FIFO'dan ivme örnekleri, 12,5 Hz. Ham değer 4096 LSB/g (±8 g);
+ *  temp: °C = temp/2 + 25. Dönüş: okunan örnek sayısı, -1 = FIFO yok/hata. */
+typedef struct { int16_t x, y, z; int8_t temp; } icm42670_fifo_sample_t;
+int icm42670_fifo_read(icm42670_fifo_sample_t* out, int max);
+
+/** 2026-12-07 DADA sürüş patlaması (workout_dada.cpp, NAR_SLEEP_LOG gerekir). on=true: ivme LP → LN (düşük gürültü),
+ *  FIFO seyreltmesi 1/2 → 1/1 (FIFO 25 → 50 Hz). İvme ODR'si (50 Hz) ve DMP ODR'si (50 Hz) DEĞİŞMEZ → APEX (adım,
+ *  serbest düşüş, eğim, WOM) aynı hızda çalışmaya devam eder. on=false: tam tersi (LP, 1/2). Yalnız sensör görevinden
+ *  (FIFO'yu okuyan görev), FIFO boşaltıldıktan hemen sonra çağrılır. ~20 ms sürer (bir ODR beklemesi, görev uyur).
+ *  arm_for_sleep / suspend açık patlamayı kendiliğinden kapatır. */
+esp_err_t icm42670_burst_ln(bool on);
+bool      icm42670_burst_active(void);
 
 /** Get hardware step count (resets on power cycle; use NVS for persistence). */
 esp_err_t icm42670_get_steps(uint32_t* out_steps);

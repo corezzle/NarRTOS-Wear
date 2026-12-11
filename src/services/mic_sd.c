@@ -1,8 +1,7 @@
 /**
  * mic_sd.c — mikrofon kayıtları için SD kart WAV yazıcı (bkz. mic_sd.h).
- * Yalnız NAR/tasma derlemesinde (TRACKER_FEATURES); saat derlemesine girmez.
+ * "mic raw|sdrec|nabiz" komutları kullanır.
  */
-#ifdef TRACKER_FEATURES
 #include "mic_sd.h"
 #include "../core/os_config.h"
 
@@ -170,4 +169,3 @@ int mic_sd_list(void (*emit)(const char*))
     return count;
 }
 
-#endif /* TRACKER_FEATURES */

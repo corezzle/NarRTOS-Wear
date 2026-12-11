@@ -10,6 +10,7 @@
  * accumulate). Burada cJSON kullanıyoruz çünkü 15+ field var, strstr kırılgan.
  */
 
+#include <esp_attr.h>
 #include "store_service.h"
 #include "store_state.h"
 #include "../../core/os_config.h"
@@ -30,7 +31,7 @@ static const char* TAG = "StoreService";
 // ─── Cache state ─────────────────────────────────────────────────────────────
 
 static SemaphoreHandle_t   s_lock          = NULL;   /* cache read/write koruma */
-static store_remote_app_t  s_cache[STORE_REMOTE_MAX];
+EXT_RAM_BSS_ATTR static store_remote_app_t  s_cache[STORE_REMOTE_MAX];   /* 2026-12-06: PSRAM'e */
 static size_t              s_cache_count   = 0;
 static int64_t             s_last_ok_us    = 0;      /* son başarılı refresh */
 static volatile bool       s_busy          = false;  /* in-flight guard */

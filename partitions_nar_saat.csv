@@ -1,0 +1,16 @@
+# NAR-ESP32S3 saat derlemesi (2026-12-05): eski partitions_nar.csv (tasma, 2026-12-06 silindi) + 128 KB çökme dökümü (assets 128 KB küçüldü).
+# Yalnız ilk 16 MB kullanılır. 16 MB üstü denendi (DIO, IDF 5.5): esp_flash okuması hep 0xBB döndü,
+# ROM yükleyici de oraya yazamaz. Sürücü çözülene kadar üst 16 MB tanımsız bırakıldı.
+# Name,   Type, SubType, Offset,   Size
+nvs,      data, nvs,     0x9000,   0x5000
+otadata,  data, ota,     0xe000,   0x2000
+app0,     app,  ota_0,   0x10000,  0x5F0000
+app1,     app,  ota_1,   0x600000, 0x5A0000
+# 2026-12-05: kalıcı olay günlüğü (8 bayt/olay, 8192 olay)
+evlog,    data, 0x42,    0xBA0000, 0x10000
+# 2026-12-05: düşme adayları (2 KB/olay, 32 olay), docs/dusme-algilama-plani.md §6
+falllog,  data, 0x41,    0xBB0000, 0x10000
+# 2026-12-05: uyku kaydı (30 sn dilim, 12 bayt; 64 sektör × 341 ≈ 7,5 gün). app1'in sonundan (yazılım ~3,2 MB).
+sleeplog, data, 0x40,    0xBC0000, 0x40000
+assets,   data, spiffs,  0xC00000, 0x3E0000
+coredump, data, coredump, 0xFE0000, 0x20000

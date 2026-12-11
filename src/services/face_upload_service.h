@@ -43,6 +43,10 @@ typedef void (*face_upload_done_cb_t)(int slot);
 esp_err_t face_upload_load_persisted(void);
 
 esp_err_t face_upload_service_start(face_upload_done_cb_t on_done);
+/* 2026-12-06: başka bir HTTP sunucusuna /photos (sayfa) ve /upload yollarını ekle (card_paste_service) */
+#include <esp_http_server.h>
+esp_err_t face_upload_register_routes(httpd_handle_t h, face_upload_done_cb_t on_done);
+bool      face_upload_prepare_store(void);   /* SPIFFS bağla (gerekirse ilk kez biçimlendir) */
 void      face_upload_service_stop(void);
 bool      face_upload_service_is_running(void);
 

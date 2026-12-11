@@ -3,7 +3,7 @@
  * @brief IMU adım sayısından hareket durumu: dinleniyor / yürüyor / koşuyor.
  *
  * Karttan bağımsız: tek girdi sensor_service_get_steps() (pedometre).
- * Çıktı telemetriye ("activity") ve tracker moduna (aktif/dinlenme) gider.
+ * Çıktıyı kadran ve sağlık ekranları okur ("get activity" komutu da).
  * `activity sim rest|walk|run` ile IMU olmadan test edilir.
  */
 #pragma once
@@ -34,6 +34,9 @@ const char* activity_state_name(activity_state_t s);
 void        activity_service_set_thresholds(uint16_t walk_spm, uint16_t run_spm);
 void        activity_service_simulate(activity_state_t s);
 void        activity_service_simulate_off(void);
+/** 2026-12-05 sağlık uygulaması: bugünkü adım ve hareketli dakika (dakikada ≥ 60 adım, tempolu yürüyüş). Gece yarısı
+ *  sıfırlanır; RTC belleğinde + 15 dk'da bir NVS'te tutulur (yeniden başlatmada kaybolmaz). */
+void        activity_service_today(uint32_t* steps, uint32_t* active_min);
 
 #ifdef __cplusplus
 }

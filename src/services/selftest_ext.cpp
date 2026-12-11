@@ -7,12 +7,10 @@
  */
 /* OS kopyası: narrtos-board-selftest/src/selftest_ext.cpp ile AYNI tutulur.
  * Yalnız NAR-ESP32S3 derlemesinde etkin (diğer kartlarda pinler farklı/denenmedi). */
-#ifdef BOARD_VARIANT_NAR
 #include "selftest_ext.h"
 #include "../hal/i2c_bus.h"
 
 #include <driver/gpio.h>
-#include <driver/i2c.h>
 #include <driver/i2s_tdm.h>
 #include <driver/uart.h>
 #include <esp_private/esp_gpio_reserve.h>   /* esp_gpio_revoke: 43/44 konsol UART0 rezervasyonunu birak */
@@ -119,7 +117,7 @@ stx_res_t stx_i2c_level(char* d, size_t n)
     if (cal) adc_cali_delete_scheme_curve_fitting(cal);
     adc_oneshot_del_unit(adc);
     /* ADC pinleri analoga aldı → I2C sürücüsünün pin ayarını geri kur */
-    i2c_set_pin(I2C_NUM_0, STX_PIN_SDA, STX_PIN_SCL, true, true, I2C_MODE_MASTER);
+    (void)i2c_bus_reattach_pins();
 
     if (cnt == 0) { snprintf(d, n, "ADC okunamadi"); return STX_SKIP; }
     int sda = sum[0] / cnt, scl = sum[1] / cnt;
@@ -693,4 +691,3 @@ stx_res_t stx_info(char* d, size_t n)
     return STX_PASS;
 }
 
-#endif /* BOARD_VARIANT_NAR */

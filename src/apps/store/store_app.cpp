@@ -91,36 +91,6 @@ static lv_timer_t*    s_install_timer = NULL;   /* mock download süresi */
  * C6'daki 368 px'lik yerleşimin oranları 240'a ölçeklendi:
  *   ikon sağı + 10 px → metin; metin genişliği ok'tan önce biter (DOT ile
  *   kırpılır); ayraç satırın en altında. */
-#ifdef BOARD_VARIANT_LCD128
-#define ST_SUB_W     118          /* rozetli satırlar için — rozet 186'da başlar */
-#define ST_PANEL_W   240
-#define ST_PANEL_H   178
-/* Detay sayfası — 240'ta ikon/başlık/açıklama küçültülür, açıklama paneli
- * aşmayacak genişliğe (176) alınır (eskiden 360 px, x=-60'tan başlıyordu). */
-#define ST_D_ICON    48
-#define ST_D_ICON_Y  30
-#define ST_D_NAME_Y  88
-#define ST_D_DESC_W  176
-#define ST_D_DESC_Y  114
-#define ST_D_BTN_F   (&lv_font_montserrat_16)   /* Open / Install */
-#define ST_D_BTN2_F  (&lv_font_montserrat_14)   /* Uninstall */
-#define ST_D_BTN_STEP 34                        /* Open → Uninstall arası */
-#define ST_LIST_PAD_B 60   /* yuvarlak ekran: son öğe alt kirişten yukarı kaydırılabilsin */
-#define ST_SCR_W     240
-#define ST_BADGE_R   206          /* durum rozetinin sağ kenarı */
-#define ST_ROW_H     62
-#define ST_ICON_SZ   36
-#define ST_ICON_X    16
-#define ST_ICON_Y    13
-#define ST_TEXT_X    62
-#define ST_NAME_Y    11
-#define ST_SUB_Y     33
-#define ST_TEXT_W    118          /* 62..180 — ok/rozet 186+ */
-#define ST_CHEV_X    196
-#define ST_CHEV_Y    22
-#define ST_SEP_X     30
-#define ST_SEP_W     180
-#else
 #define ST_SUB_W     280
 #define ST_PANEL_W   410
 #define ST_PANEL_H   380
@@ -147,7 +117,6 @@ static lv_timer_t*    s_install_timer = NULL;   /* mock download süresi */
 #define ST_CHEV_Y    30
 #define ST_SEP_X     15
 #define ST_SEP_W     380
-#endif
 
 static void build_header(lv_obj_t* screen);
 static void build_tab_bar(lv_obj_t* screen);
@@ -169,17 +138,9 @@ static void build_header(lv_obj_t* screen)
 {
     s_header_lbl = lv_label_create(screen);
     lv_obj_set_style_text_color(s_header_lbl, lv_color_white(), 0);
-#ifdef BOARD_VARIANT_LCD128
-    lv_obj_set_style_text_font(s_header_lbl, &lv_font_montserrat_16, 0);
-#else
     lv_obj_set_style_text_font(s_header_lbl, &lv_font_montserrat_28, 0);
-#endif
     lv_label_set_text(s_header_lbl, "Store");
-#ifdef BOARD_VARIANT_LCD128
-    lv_obj_align(s_header_lbl, LV_ALIGN_TOP_MID, 0, 14);
-#else
     lv_obj_align(s_header_lbl, LV_ALIGN_TOP_MID, 0, 22);
-#endif
     lv_obj_clear_flag(s_header_lbl, LV_OBJ_FLAG_CLICKABLE);
 }
 
@@ -194,11 +155,7 @@ static lv_obj_t* make_tab_button(lv_obj_t* parent, const char* text,
 {
     lv_obj_t* btn = lv_obj_create(parent);
     lv_obj_remove_style_all(btn);
-#ifdef BOARD_VARIANT_LCD128
-    lv_obj_set_size(btn, 90, 28);
-#else
     lv_obj_set_size(btn, 158, 38);
-#endif
     lv_obj_set_pos(btn, x, y);
     lv_obj_set_style_radius(btn, 12, 0);
     lv_obj_set_style_bg_color(btn, lv_color_make(0x2C, 0x2C, 0x2E), 0);
@@ -209,11 +166,7 @@ static lv_obj_t* make_tab_button(lv_obj_t* parent, const char* text,
 
     lv_obj_t* lbl = lv_label_create(btn);
     lv_obj_set_style_text_color(lbl, lv_color_white(), 0);
-#ifdef BOARD_VARIANT_LCD128
-    lv_obj_set_style_text_font(lbl, &lv_font_montserrat_14, 0);
-#else
     lv_obj_set_style_text_font(lbl, &lv_font_montserrat_20, 0);
-#endif
     lv_label_set_text(lbl, text);
     lv_obj_center(lbl);
     lv_obj_clear_flag(lbl, LV_OBJ_FLAG_CLICKABLE);
@@ -225,15 +178,9 @@ static lv_obj_t* make_tab_button(lv_obj_t* parent, const char* text,
 
 static void build_tab_bar(lv_obj_t* screen)
 {
-#ifdef BOARD_VARIANT_LCD128
-    const int32_t TAB_Y = 38;
-    s_tab_apps  = make_tab_button(screen, "Apps",  26,        TAB_Y, tab_apps_clicked_cb);
-    s_tab_faces = make_tab_button(screen, "Faces", 26 + 90+8, TAB_Y, tab_faces_clicked_cb);
-#else
     const int32_t TAB_Y = 68;
     s_tab_apps  = make_tab_button(screen, "Apps",  46,         TAB_Y, tab_apps_clicked_cb);
     s_tab_faces = make_tab_button(screen, "Faces", 46 + 158+10, TAB_Y, tab_faces_clicked_cb);
-#endif
 }
 
 // Forward declarations — switch_to_tab() rebuild_faces_panel() çağırıyor (v1.4.61)
@@ -267,11 +214,7 @@ static void build_content(lv_obj_t* screen)
     s_content = lv_obj_create(screen);
     lv_obj_remove_style_all(s_content);
     lv_obj_set_size(s_content, ST_PANEL_W, ST_PANEL_H);
-    #ifdef BOARD_VARIANT_LCD128
-lv_obj_set_pos(s_content, 0, 74);
-#else
 lv_obj_set_pos(s_content, 0, 120);
-#endif
     lv_obj_set_style_bg_opa(s_content, LV_OPA_TRANSP, 0);
     lv_obj_set_style_border_width(s_content, 0, 0);
     lv_obj_set_style_pad_all(s_content, 0, 0);
@@ -357,11 +300,7 @@ static void build_app_row(lv_obj_t* parent, int catalog_idx, int32_t y)
 
     lv_obj_t* icon_lbl = lv_label_create(icon_bg);
     lv_obj_set_style_text_color(icon_lbl, lv_color_white(), 0);
-#ifdef BOARD_VARIANT_LCD128
-    lv_obj_set_style_text_font(icon_lbl, &lv_font_montserrat_16, 0);
-#else
     lv_obj_set_style_text_font(icon_lbl, &lv_font_montserrat_24, 0);
-#endif
     lv_label_set_text(icon_lbl, e->icon_symbol);
     lv_obj_center(icon_lbl);
     lv_obj_clear_flag(icon_lbl, LV_OBJ_FLAG_CLICKABLE);
@@ -370,11 +309,7 @@ static void build_app_row(lv_obj_t* parent, int catalog_idx, int32_t y)
     /* Ad — üst satır, beyaz */
     lv_obj_t* name_lbl = lv_label_create(row);
     lv_obj_set_style_text_color(name_lbl, lv_color_white(), 0);
-#ifdef BOARD_VARIANT_LCD128
-    lv_obj_set_style_text_font(name_lbl, &lv_font_montserrat_16, 0);
-#else
     lv_obj_set_style_text_font(name_lbl, &lv_font_montserrat_22, 0);
-#endif
     lv_label_set_text(name_lbl, e->name);
     lv_label_set_long_mode(name_lbl, LV_LABEL_LONG_DOT);
     /* Tek satır + "..." : LONG_DOT ancak yükseklik SABİT olduğunda kırpar,
@@ -388,11 +323,7 @@ static void build_app_row(lv_obj_t* parent, int catalog_idx, int32_t y)
     /* Subtitle — alt satır, gri */
     lv_obj_t* sub_lbl = lv_label_create(row);
     lv_obj_set_style_text_color(sub_lbl, lv_color_make(0x8E, 0x8E, 0x93), 0);
-#ifdef BOARD_VARIANT_LCD128
-    lv_obj_set_style_text_font(sub_lbl, &lv_font_montserrat_12, 0);
-#else
     lv_obj_set_style_text_font(sub_lbl, &lv_font_montserrat_16, 0);
-#endif
     lv_label_set_text(sub_lbl, e->subtitle);
     lv_label_set_long_mode(sub_lbl, LV_LABEL_LONG_DOT);
     lv_obj_set_size(sub_lbl, ST_TEXT_W,
@@ -404,11 +335,7 @@ static void build_app_row(lv_obj_t* parent, int catalog_idx, int32_t y)
     /* Chevron (sağ ok) */
     lv_obj_t* chev = lv_label_create(row);
     lv_obj_set_style_text_color(chev, lv_color_make(0x8E, 0x8E, 0x93), 0);
-#ifdef BOARD_VARIANT_LCD128
-    lv_obj_set_style_text_font(chev, &lv_font_montserrat_14, 0);
-#else
     lv_obj_set_style_text_font(chev, &lv_font_montserrat_20, 0);
-#endif
     lv_label_set_text(chev, LV_SYMBOL_RIGHT);
     lv_obj_set_pos(chev, ST_CHEV_X, ST_CHEV_Y);
     lv_obj_clear_flag(chev, LV_OBJ_FLAG_CLICKABLE);
@@ -507,11 +434,7 @@ static void build_face_row(lv_obj_t* parent, int catalog_idx, int32_t y)
 
     lv_obj_t* icon_lbl = lv_label_create(icon_bg);
     lv_obj_set_style_text_color(icon_lbl, lv_color_white(), 0);
-#ifdef BOARD_VARIANT_LCD128
-    lv_obj_set_style_text_font(icon_lbl, &lv_font_montserrat_16, 0);
-#else
     lv_obj_set_style_text_font(icon_lbl, &lv_font_montserrat_24, 0);
-#endif
     lv_label_set_text(icon_lbl, e->icon_symbol);
     lv_obj_center(icon_lbl);
     lv_obj_clear_flag(icon_lbl, LV_OBJ_FLAG_CLICKABLE);
@@ -520,11 +443,7 @@ static void build_face_row(lv_obj_t* parent, int catalog_idx, int32_t y)
     /* Ad — üst */
     lv_obj_t* name_lbl = lv_label_create(row);
     lv_obj_set_style_text_color(name_lbl, lv_color_white(), 0);
-#ifdef BOARD_VARIANT_LCD128
-    lv_obj_set_style_text_font(name_lbl, &lv_font_montserrat_16, 0);
-#else
     lv_obj_set_style_text_font(name_lbl, &lv_font_montserrat_22, 0);
-#endif
     lv_label_set_text(name_lbl, e->name);
     lv_label_set_long_mode(name_lbl, LV_LABEL_LONG_DOT);
     /* Tek satır + "..." : LONG_DOT ancak yükseklik SABİT olduğunda kırpar,
@@ -538,11 +457,7 @@ static void build_face_row(lv_obj_t* parent, int catalog_idx, int32_t y)
     /* Subtitle — alt */
     lv_obj_t* sub_lbl = lv_label_create(row);
     lv_obj_set_style_text_color(sub_lbl, lv_color_make(0x8E, 0x8E, 0x93), 0);
-#ifdef BOARD_VARIANT_LCD128
-    lv_obj_set_style_text_font(sub_lbl, &lv_font_montserrat_12, 0);
-#else
     lv_obj_set_style_text_font(sub_lbl, &lv_font_montserrat_16, 0);
-#endif
     lv_label_set_text(sub_lbl, e->subtitle);
     lv_label_set_long_mode(sub_lbl, LV_LABEL_LONG_DOT);
     lv_obj_set_size(sub_lbl, ST_SUB_W,
@@ -552,27 +467,13 @@ static void build_face_row(lv_obj_t* parent, int catalog_idx, int32_t y)
     lv_obj_add_flag(sub_lbl, LV_OBJ_FLAG_EVENT_BUBBLE);
     /* Status badge sağda — "Installed" (gri) veya "Install" (mavi) */
     lv_obj_t* badge = lv_label_create(row);
-#ifdef BOARD_VARIANT_LCD128
-    lv_obj_set_style_text_font(badge, &lv_font_montserrat_14, 0);
-#else
     lv_obj_set_style_text_font(badge, &lv_font_montserrat_20, 0);
-#endif
     if (installed) {
         lv_obj_set_style_text_color(badge, lv_color_make(0x8E, 0x8E, 0x93), 0);
-#ifdef BOARD_VARIANT_LCD128
-        /* Session 38b: 240'ta "Installed" (90 px) alt yazının üstüne
-         * biniyordu — App Store kalıbı: kısa simge. */
-        lv_label_set_text(badge, LV_SYMBOL_OK);
-#else
         lv_label_set_text(badge, "Installed");
-#endif
     } else {
         lv_obj_set_style_text_color(badge, lv_color_make(0x0A, 0x84, 0xFF), 0);
-#ifdef BOARD_VARIANT_LCD128
-        lv_label_set_text(badge, LV_SYMBOL_DOWNLOAD);
-#else
         lv_label_set_text(badge, "Install");
-#endif
     }
     lv_obj_update_layout(badge);
     lv_obj_set_pos(badge, ST_BADGE_R - lv_obj_get_width(badge), ST_CHEV_Y);
@@ -650,11 +551,7 @@ static void build_remote_face_row(lv_obj_t* parent, int remote_idx, int32_t y,
 
     lv_obj_t* icon_lbl = lv_label_create(icon_bg);
     lv_obj_set_style_text_color(icon_lbl, lv_color_white(), 0);
-#ifdef BOARD_VARIANT_LCD128
-    lv_obj_set_style_text_font(icon_lbl, &lv_font_montserrat_16, 0);
-#else
     lv_obj_set_style_text_font(icon_lbl, &lv_font_montserrat_24, 0);
-#endif
     lv_label_set_text(icon_lbl, store_icon_from_string(r->icon_symbol));
     lv_obj_center(icon_lbl);
     lv_obj_clear_flag(icon_lbl, LV_OBJ_FLAG_CLICKABLE);
@@ -664,11 +561,7 @@ static void build_remote_face_row(lv_obj_t* parent, int remote_idx, int32_t y,
     lv_obj_t* name_lbl = lv_label_create(row);
     lv_obj_set_style_text_color(name_lbl,
         binary_ok ? lv_color_white() : lv_color_make(0x8E, 0x8E, 0x93), 0);
-#ifdef BOARD_VARIANT_LCD128
-    lv_obj_set_style_text_font(name_lbl, &lv_font_montserrat_16, 0);
-#else
     lv_obj_set_style_text_font(name_lbl, &lv_font_montserrat_22, 0);
-#endif
     lv_label_set_text(name_lbl, r->name);
     lv_label_set_long_mode(name_lbl, LV_LABEL_LONG_DOT);
     /* Tek satır + "..." : LONG_DOT ancak yükseklik SABİT olduğunda kırpar,
@@ -682,11 +575,7 @@ static void build_remote_face_row(lv_obj_t* parent, int remote_idx, int32_t y,
     /* Subtitle */
     lv_obj_t* sub_lbl = lv_label_create(row);
     lv_obj_set_style_text_color(sub_lbl, lv_color_make(0x8E, 0x8E, 0x93), 0);
-#ifdef BOARD_VARIANT_LCD128
-    lv_obj_set_style_text_font(sub_lbl, &lv_font_montserrat_12, 0);
-#else
     lv_obj_set_style_text_font(sub_lbl, &lv_font_montserrat_16, 0);
-#endif
     lv_label_set_text(sub_lbl, r->subtitle);
     lv_label_set_long_mode(sub_lbl, LV_LABEL_LONG_DOT);
     lv_obj_set_size(sub_lbl, ST_TEXT_W,
@@ -697,33 +586,17 @@ static void build_remote_face_row(lv_obj_t* parent, int remote_idx, int32_t y,
 
     /* Status badge — 3 durum */
     lv_obj_t* badge = lv_label_create(row);
-#ifdef BOARD_VARIANT_LCD128
-    lv_obj_set_style_text_font(badge, &lv_font_montserrat_14, 0);
-#else
     lv_obj_set_style_text_font(badge, &lv_font_montserrat_20, 0);
-#endif
     if (!binary_ok) {
         /* Saatte binary yok veya firmware eski → "Update Req." kısa gösterim */
         lv_obj_set_style_text_color(badge, lv_color_make(0xFF, 0x9F, 0x0A), 0);
-#ifdef BOARD_VARIANT_LCD128
-        lv_label_set_text(badge, LV_SYMBOL_WARNING);
-#else
         lv_label_set_text(badge, "Update");
-#endif
     } else if (installed) {
         lv_obj_set_style_text_color(badge, lv_color_make(0x8E, 0x8E, 0x93), 0);
-#ifdef BOARD_VARIANT_LCD128
-        lv_label_set_text(badge, LV_SYMBOL_OK);
-#else
         lv_label_set_text(badge, "Installed");
-#endif
     } else {
         lv_obj_set_style_text_color(badge, lv_color_make(0x0A, 0x84, 0xFF), 0);
-#ifdef BOARD_VARIANT_LCD128
-        lv_label_set_text(badge, LV_SYMBOL_DOWNLOAD);
-#else
         lv_label_set_text(badge, "Install");
-#endif
     }
     lv_obj_update_layout(badge);
     lv_obj_set_pos(badge, ST_BADGE_R - lv_obj_get_width(badge), ST_CHEV_Y);
@@ -948,15 +821,9 @@ static void show_app_detail(int catalog_idx)
      * curve'inden uzaklaş). Kullanıcı raporu: küçük back arrow zor tıklanıyor. */
     lv_obj_t* back = lv_label_create(s_detail_view);
     lv_obj_set_style_text_color(back, lv_color_make(0x0A, 0x84, 0xFF), 0);
-#ifdef BOARD_VARIANT_LCD128
-    lv_obj_set_style_text_font(back, &lv_font_montserrat_14, 0);
-    lv_label_set_text(back, LV_SYMBOL_LEFT " Store");
-    lv_obj_set_pos(back, 56, 10);   /* yuvarlak ekranda sol-üst köşe bezel altı */
-#else
     lv_obj_set_style_text_font(back, &lv_font_montserrat_20, 0);
     lv_label_set_text(back, LV_SYMBOL_LEFT "  Store");
     lv_obj_set_pos(back, 24, 14);
-#endif
     lv_obj_add_flag(back, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_set_ext_click_area(back, 28);
     lv_obj_add_event_cb(back, detail_back_cb, LV_EVENT_CLICKED, NULL);
@@ -973,11 +840,7 @@ static void show_app_detail(int catalog_idx)
 
     lv_obj_t* icon_lbl = lv_label_create(icon_bg);
     lv_obj_set_style_text_color(icon_lbl, lv_color_white(), 0);
-#ifdef BOARD_VARIANT_LCD128
-    lv_obj_set_style_text_font(icon_lbl, &lv_font_montserrat_24, 0);
-#else
     lv_obj_set_style_text_font(icon_lbl, &lv_font_montserrat_46, 0);
-#endif
     lv_label_set_text(icon_lbl, e->icon_symbol);
     lv_obj_center(icon_lbl);
     lv_obj_clear_flag(icon_lbl, LV_OBJ_FLAG_CLICKABLE);
@@ -985,11 +848,7 @@ static void show_app_detail(int catalog_idx)
     /* App adı — büyük başlık */
     lv_obj_t* name = lv_label_create(s_detail_view);
     lv_obj_set_style_text_color(name, lv_color_white(), 0);
-#ifdef BOARD_VARIANT_LCD128
-    lv_obj_set_style_text_font(name, &lv_font_montserrat_16, 0);
-#else
     lv_obj_set_style_text_font(name, &lv_font_montserrat_28, 0);
-#endif
     lv_label_set_text(name, e->name);
     lv_obj_align(name, LV_ALIGN_TOP_MID, 0, ST_D_NAME_Y);
     lv_obj_clear_flag(name, LV_OBJ_FLAG_CLICKABLE);
@@ -997,11 +856,7 @@ static void show_app_detail(int catalog_idx)
     /* Açıklama — multi-line wrap */
     lv_obj_t* desc = lv_label_create(s_detail_view);
     lv_obj_set_style_text_color(desc, lv_color_make(0xC7, 0xC7, 0xCC), 0);
-#ifdef BOARD_VARIANT_LCD128
-    lv_obj_set_style_text_font(desc, &lv_font_montserrat_14, 0);
-#else
     lv_obj_set_style_text_font(desc, &lv_font_montserrat_20, 0);
-#endif
     lv_obj_set_style_text_line_space(desc, 4, 0);
     lv_label_set_long_mode(desc, LV_LABEL_LONG_WRAP);
     lv_obj_set_width(desc, ST_D_DESC_W);
@@ -1024,11 +879,7 @@ static void show_app_detail(int catalog_idx)
      */
     lv_obj_update_layout(desc);
     const int32_t desc_bottom = lv_obj_get_y(desc) + lv_obj_get_height(desc);
-#ifdef BOARD_VARIANT_LCD128
-    int32_t btn_y = desc_bottom + 14;   /* 240'ta daha az kaydırma gereksin */
-#else
     int32_t btn_y = desc_bottom + 28;   /* description'dan 28px aşağı */
-#endif
 
     bool installed = store_is_installed(e->id);
 

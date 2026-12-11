@@ -60,13 +60,8 @@
 
 static const char* TAG = "AlarmApp";
 
-#ifdef BOARD_VARIANT_LCD128
-#define SAFE_X 18
-#define SAFE_W 204
-#else
 #define SAFE_X 12
 #define SAFE_W 386
-#endif
 
 typedef enum { VIEW_LIST, VIEW_EDIT, VIEW_RINGING } view_t;
 
@@ -124,16 +119,8 @@ static lv_obj_t* s_dow_chips[7] = {};   /* Pazar..Cumartesi */
  *     gap (eski 4 px overlap'tan kurtuldu).
  *   - HH/MM kutuları y=178 (mid 210), colon y=194. Dakika dial 12 sayılı
  *     (00,05,...,55) — değişmedi. */
-#ifdef BOARD_VARIANT_LCD128
-#define DIAL_CX 120
-#else
 #define DIAL_CX        205
-#endif
-#ifdef BOARD_VARIANT_LCD128
-#define DIAL_CY 112   /* Session 40: dial 164→140, merkez yukarı — altta gün chip'lerine yer */
-#else
 #define DIAL_CY        210
-#endif
 /* Geometri kısıtları (yan label "03"/"09" / "15"/"21" ile HH/MM kutuları
  * arasında yeterli gap olması gerekiyor):
  *   Label "03" merkez x = 205 + DIAL_LABEL_R, label genişliği ~28 px (font 22).
@@ -145,26 +132,10 @@ static lv_obj_t* s_dow_chips[7] = {};   /* Pazar..Cumartesi */
  * label boxes ile çakışıyordu ve AM/PM swap sırasında stale framebuffer
  * artığı (LVGL partial redraw region overlap) "bozuk tasarım" görüntüsü
  * yaratıyordu (kullanıcı 12→00 geçişinde resimle bildirdi). */
-#ifdef BOARD_VARIANT_LCD128
-#define DIAL_LABEL_R 50   /* Session 42: etiketler kutulardan ve marker'dan ayrıldı */
-#else
 #define DIAL_LABEL_R   115
-#endif
-#ifdef BOARD_VARIANT_LCD128
-#define DIAL_MARKER_R 70   /* Session 42: dial halkasının (r=70) tam üstünde */
-#else
 #define DIAL_MARKER_R  140
-#endif    /* tepe marker y_top=70, header end y=57 → 13 px gap */
-#ifdef BOARD_VARIANT_LCD128
-/* Session 40: bu ikisi AMOLED değeriydi — 240'ta dial yarıçapı 70 iken
- * INNER_DEAD 60 yalnız 10 px'lik bir halkayı dokunulabilir bırakıyordu
- * (dial'a dokununca çoğu zaman hiçbir şey olmuyordu). */
-#define DIAL_INNER_DEAD 28    /* kutuların (±21, 40 px) dışı */
-#define DIAL_OUTER_MAX  80
-#else
 #define DIAL_INNER_DEAD 60    /* tap merkeze < 60 px ise yoksay (boxes alanı) */
 #define DIAL_OUTER_MAX 148    /* tap > 148 px yoksay (marker R=140'ın 8 px dışı) */
-#endif
 
 /* ── Statik stiller (LVGL 9.2 default-tema baypasları) ─────────────────────
  * `lv_obj_remove_style_all` + ardışık `lv_obj_set_style_bg_color(...,STATE)`
@@ -384,15 +355,9 @@ static void show_list(void)
      * isabet ettirmek kolay olsun. */
     lv_obj_t* back = lv_label_create(s_view_list);
     lv_obj_set_style_text_color(back, lv_color_make(0x4A, 0xC0, 0xFF), 0);
-#ifdef BOARD_VARIANT_LCD128
-    lv_obj_set_style_text_font(back, &lv_font_montserrat_16, 0);
-    lv_obj_align(back, LV_ALIGN_TOP_LEFT, 56, 22);   /* Session 40: (50,18) köşesi bezel altındaydı */
-    lv_label_set_text(back, LV_SYMBOL_LEFT);   /* dar ekranda sadece ok */
-#else
     lv_obj_set_style_text_font(back, &lv_font_montserrat_20, 0);
     lv_obj_align(back, LV_ALIGN_TOP_LEFT, 50, 32);
     lv_label_set_text(back, LV_SYMBOL_LEFT " Back");
-#endif
     lv_obj_add_flag(back, LV_OBJ_FLAG_CLICKABLE);
     /* v1.4.64: 20 → 28 (Apple HIG min 44×44 touch target) */
     lv_obj_set_ext_click_area(back, 28);
@@ -400,25 +365,15 @@ static void show_list(void)
 
     lv_obj_t* title = lv_label_create(s_view_list);
     lv_obj_set_style_text_color(title, lv_color_white(), 0);
-#ifdef BOARD_VARIANT_LCD128
-    lv_obj_set_style_text_font(title, &lv_font_montserrat_16, 0);
-    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 18);
-#else
     lv_obj_set_style_text_font(title, &lv_font_montserrat_22, 0);
     lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 30);
-#endif
     lv_label_set_text(title, "Alarms");
 
     /* Kaydırılabilir içerik alanı */
     lv_obj_t* content = lv_obj_create(s_view_list);
     lv_obj_remove_style_all(content);
-#ifdef BOARD_VARIANT_LCD128
-    lv_obj_set_pos(content, SAFE_X, 44);
-    lv_obj_set_size(content, SAFE_W, 136);
-#else
     lv_obj_set_pos(content, SAFE_X, 72);
     lv_obj_set_size(content, SAFE_W, 398);
-#endif
     lv_obj_set_flex_flow(content, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_flex_align(content, LV_FLEX_ALIGN_START,
                                    LV_FLEX_ALIGN_CENTER,
@@ -438,11 +393,7 @@ static void show_list(void)
 
         lv_obj_t* row = lv_obj_create(content);
         lv_obj_remove_style_all(row);
-#ifdef BOARD_VARIANT_LCD128
-        lv_obj_set_size(row, SAFE_W - 4, 56);
-#else
         lv_obj_set_size(row, SAFE_W - 4, 78);
-#endif
         lv_obj_set_style_radius(row, 16, 0);
         lv_obj_set_style_bg_color(row, lv_color_make(0x16, 0x16, 0x1F), 0);
         lv_obj_set_style_bg_opa(row, LV_OPA_COVER, 0);
@@ -456,11 +407,7 @@ static void show_list(void)
         lv_obj_t* tlbl = lv_label_create(row);
         lv_obj_set_style_text_color(tlbl,
             a.enabled ? lv_color_white() : lv_color_make(0x55, 0x55, 0x60), 0);
-#ifdef BOARD_VARIANT_LCD128
-        lv_obj_set_style_text_font(tlbl, &lv_font_montserrat_22, 0);
-#else
         lv_obj_set_style_text_font(tlbl, &lv_font_montserrat_40, 0);
-#endif
         lv_obj_align(tlbl, LV_ALIGN_LEFT_MID, 0, -8);
         lv_label_set_text_fmt(tlbl, "%02u:%02u", a.hour, a.minute);
 
@@ -478,11 +425,7 @@ static void show_list(void)
 
         /* Toggle (sağ) */
         lv_obj_t* sw = lv_switch_create(row);
-#ifdef BOARD_VARIANT_LCD128
-        lv_obj_set_size(sw, 44, 24);
-#else
         lv_obj_set_size(sw, 56, 30);
-#endif
         lv_obj_align(sw, LV_ALIGN_RIGHT_MID, 0, 0);
         lv_obj_set_style_bg_color(sw, lv_color_make(0x33, 0x33, 0x33), 0);
         lv_obj_set_style_bg_color(sw, toggle_color(true), LV_PART_INDICATOR | LV_STATE_CHECKED);
@@ -518,18 +461,10 @@ static void show_list(void)
          * panelinde (driver veya hardware), uygulama kodunda değil. */
         lv_obj_t* add = lv_obj_create(s_view_list);
         lv_obj_remove_style_all(add);
-#ifdef BOARD_VARIANT_LCD128
-        lv_obj_set_size(add, 46, 46);
-#else
         lv_obj_set_size(add, 64, 64);
-#endif
         /* Bottom edge'den 50 px yukarı: AMOLED rounded corner mask'tan kesin
          * uzak (corner radius tipik ~40-50 px). Önceki -18 corner'a yakındı. */
-#ifdef BOARD_VARIANT_LCD128
-        lv_obj_align(add, LV_ALIGN_BOTTOM_MID, 0, -12);
-#else
         lv_obj_align(add, LV_ALIGN_BOTTOM_MID, 0, -50);
-#endif
         lv_obj_set_style_radius(add, LV_RADIUS_CIRCLE, 0);
         lv_obj_set_style_bg_color(add, lv_color_make(0xFF, 0x9F, 0x0A), 0);
         lv_obj_set_style_bg_opa(add, LV_OPA_COVER, 0);
@@ -543,11 +478,7 @@ static void show_list(void)
 
         lv_obj_t* plus = lv_label_create(add);
         lv_obj_set_style_text_color(plus, lv_color_white(), 0);
-#ifdef BOARD_VARIANT_LCD128
-        lv_obj_set_style_text_font(plus, &lv_font_montserrat_20, 0);
-#else
         lv_obj_set_style_text_font(plus, &lv_font_montserrat_28, 0);
-#endif
         lv_obj_center(plus);
         lv_label_set_text(plus, LV_SYMBOL_PLUS);
         lv_obj_add_flag(plus, LV_OBJ_FLAG_EVENT_BUBBLE);
@@ -648,15 +579,8 @@ static void update_pos_marker(void)
     int y = DIAL_CY + (int)(DIAL_MARKER_R * sinf(ang_rad));
     int w = lv_obj_get_width(s_pos_marker);
     int h = lv_obj_get_height(s_pos_marker);
-#ifdef BOARD_VARIANT_LCD128
-    /* Session 42: yerleşim henüz hesaplanmamışken 18'e düşüyordu → 10 px nokta
-     * 4 px sol-üste kayıyordu (halkanın dışında değil, içinde duruyordu). */
-    if (w <= 0) w = 10;
-    if (h <= 0) h = 10;
-#else
     if (w <= 0) w = 18;
     if (h <= 0) h = 18;
-#endif
 
     /* STALE FB FIX — marker "çift nokta" artifact (kullanıcı raporu 2026-05-04):
      * Önceki "old position invalidate + 4 px margin" yaklaşımı yetersiz —
@@ -875,15 +799,9 @@ static void show_edit(int idx)
      * Cancel/Save için arka plan dolgusu yok; sadece etiket dokunulabilir. */
     lv_obj_t* cancel = lv_label_create(s_view_edit);
     lv_obj_set_style_text_color(cancel, lv_color_make(0x4A, 0xC0, 0xFF), 0);
-#ifdef BOARD_VARIANT_LCD128
-    lv_obj_set_style_text_font(cancel, &lv_font_montserrat_16, 0);
-    lv_obj_align(cancel, LV_ALIGN_TOP_LEFT, 56, 16);   /* Session 42: tepe marker'a yer (16..33) */
-    lv_label_set_text(cancel, LV_SYMBOL_CLOSE);
-#else
     lv_obj_set_style_text_font(cancel, &lv_font_montserrat_20, 0);
     lv_obj_align(cancel, LV_ALIGN_TOP_LEFT, 50, 32);
     lv_label_set_text(cancel, "Cancel");
-#endif
     lv_obj_add_flag(cancel, LV_OBJ_FLAG_CLICKABLE);
     /* v1.4.64: 18 → 26 (orta seviye — title label'ı orta bölgede, çakışmamalı) */
     lv_obj_set_ext_click_area(cancel, 26);
@@ -892,15 +810,9 @@ static void show_edit(int idx)
 
     lv_obj_t* save = lv_label_create(s_view_edit);
     lv_obj_set_style_text_color(save, lv_color_make(0xFF, 0x9F, 0x0A), 0);
-#ifdef BOARD_VARIANT_LCD128
-    lv_obj_set_style_text_font(save, &lv_font_montserrat_16, 0);
-    lv_obj_align(save, LV_ALIGN_TOP_RIGHT, -56, 16);
-    lv_label_set_text(save, LV_SYMBOL_OK);
-#else
     lv_obj_set_style_text_font(save, &lv_font_montserrat_20, 0);
     lv_obj_align(save, LV_ALIGN_TOP_RIGHT, -50, 32);
     lv_label_set_text(save, "Save");
-#endif
     lv_obj_add_flag(save, LV_OBJ_FLAG_CLICKABLE);
     /* v1.4.64: 18 → 26 (orta seviye — Cancel ile simetrik) */
     lv_obj_set_ext_click_area(save, 26);
@@ -909,15 +821,9 @@ static void show_edit(int idx)
 
     lv_obj_t* title = lv_label_create(s_view_edit);
     lv_obj_set_style_text_color(title, lv_color_white(), 0);
-#ifdef BOARD_VARIANT_LCD128
-    lv_obj_set_style_text_font(title, &lv_font_montserrat_14, 0);
-    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 16);
-    lv_label_set_text(title,
-#else
     lv_obj_set_style_text_font(title, &lv_font_montserrat_20, 0);
     lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 32);
     lv_label_set_text(title,
-#endif
         alarm_service_slot_used((uint8_t)idx) ? "Edit Alarm" : "New Alarm");
 
     /* ── Apple Watch tarzı dial + iki sabit HH/MM kutusu ─────────────────
@@ -963,19 +869,8 @@ static void show_edit(int idx)
                          int label_offset) -> lv_obj_t* {
         lv_obj_t* dial = lv_obj_create(parent);
         lv_obj_remove_style_all(dial);
-#ifdef BOARD_VARIANT_LCD128
-        lv_obj_set_size(dial, 140, 140);
-        lv_obj_align(dial, LV_ALIGN_TOP_MID, 0, 42);   /* merkez y=112 = DIAL_CY */
-        /* Session 42: görünür ince halka — sayılar boşlukta yüzüyordu, nereye
-         * dokunulacağı belli değildi. Marker (R=70) tam bu halkanın üstünde. */
-        lv_obj_set_style_radius(dial, LV_RADIUS_CIRCLE, 0);
-        lv_obj_set_style_border_width(dial, 1, 0);
-        lv_obj_set_style_border_color(dial, lv_color_make(0x2E, 0x2E, 0x38), 0);
-        lv_obj_set_style_border_opa(dial, LV_OPA_COVER, 0);
-#else
         lv_obj_set_size(dial, 300, 300);
         lv_obj_align(dial, LV_ALIGN_TOP_MID, 0, 60);
-#endif
         lv_obj_clear_flag(dial, LV_OBJ_FLAG_SCROLLABLE);
         /* Dial tüm yüzeyi clickable: dokunma → açı → değer. */
         lv_obj_add_flag(dial, LV_OBJ_FLAG_CLICKABLE);
@@ -989,11 +884,7 @@ static void show_edit(int idx)
             int shown = v + label_offset;/* ekrandaki sayı (AM: v, PM: v+12) */
             lv_obj_t* lbl = lv_label_create(dial);
             lv_obj_set_style_text_color(lbl, lv_color_make(0xDD, 0xDD, 0xE3), 0);
-#ifdef BOARD_VARIANT_LCD128
-            lv_obj_set_style_text_font (lbl, &lv_font_montserrat_14, 0);
-#else
             lv_obj_set_style_text_font (lbl, &lv_font_montserrat_22, 0);
-#endif
             char buf[8]; snprintf(buf, sizeof(buf), "%02u", (unsigned)shown);
             lv_label_set_text(lbl, buf);
             float ang_rad = ((float)v * 360.0f / (float)max_val - 90.0f)
@@ -1036,18 +927,10 @@ static void show_edit(int idx)
         lv_obj_remove_style_all(box);
         /* Box 78×60: yan dial label'larıyla (R=115) net gap için 86×64'ten
          * küçültüldü. "00" font 32 ≈ 36 px → padding 21 px her yan. */
-#ifdef BOARD_VARIANT_LCD128
-        lv_obj_set_size(box, 34, 28);   /* Session 42: 40→34, yan etiketlere değiyordu; iki nokta için 8 px boşluk */
-#else
         lv_obj_set_size(box, 78, 60);
-#endif
         /* y_offset 180: DIAL_CY=210, box height=60 → vertical center
          * 180+30=210 = DIAL_CY. Box y=180-240. */
-#ifdef BOARD_VARIANT_LCD128
-        lv_obj_align(box, LV_ALIGN_TOP_MID, (x_off * 21) / 44, 98);   /* ±21, merkez y=112 */
-#else
         lv_obj_align(box, LV_ALIGN_TOP_MID, x_off, 180);
-#endif
         lv_obj_set_style_bg_color(box, lv_color_make(0x16, 0x16, 0x1F), 0);
         lv_obj_set_style_bg_opa  (box, LV_OPA_COVER, 0);
         lv_obj_set_style_radius  (box, 16, 0);
@@ -1065,17 +948,9 @@ static void show_edit(int idx)
 
         *out_lbl = lv_label_create(box);
         lv_obj_set_style_text_color(*out_lbl, lv_color_white(), 0);
-#ifdef BOARD_VARIANT_LCD128
-        lv_obj_set_style_text_font (*out_lbl, &lv_font_montserrat_20, 0);
-#else
         lv_obj_set_style_text_font (*out_lbl, &lv_font_montserrat_32, 0);
-#endif
         lv_obj_set_style_text_align(*out_lbl, LV_TEXT_ALIGN_CENTER, 0);
-#ifdef BOARD_VARIANT_LCD128
-        lv_obj_set_width           (*out_lbl, 34);
-#else
         lv_obj_set_width           (*out_lbl, 78);
-#endif
         lv_obj_align              (*out_lbl, LV_ALIGN_CENTER, 0, 0);
         return box;
     };
@@ -1090,24 +965,15 @@ static void show_edit(int idx)
      * cap height ~24 → y=196 baseline'i kutu mid'e yakın. */
     lv_obj_t* colon = lv_label_create(s_view_edit);
     lv_obj_set_style_text_color(colon, lv_color_white(), 0);
-#ifdef BOARD_VARIANT_LCD128
-    lv_obj_set_style_text_font(colon, &lv_font_montserrat_20, 0);
-    lv_obj_align(colon, LV_ALIGN_TOP_MID, 0, 101);
-#else
     lv_obj_set_style_text_font(colon, &lv_font_montserrat_32, 0);
     lv_obj_align(colon, LV_ALIGN_TOP_MID, 0, 196);
-#endif
     lv_label_set_text(colon, ":");
 
     /* Position marker — turuncu nokta, dial perimeter'inde aktif değerin
      * açısal pozisyonunda durur. 14→18 büyütüldü, dial ile orantılı. */
     s_pos_marker = lv_obj_create(s_view_edit);
     lv_obj_remove_style_all(s_pos_marker);
-#ifdef BOARD_VARIANT_LCD128
-    lv_obj_set_size(s_pos_marker, 10, 10);   /* Session 42: 12 → 10, "15" etiketine biniyordu */
-#else
     lv_obj_set_size(s_pos_marker, 18, 18);
-#endif
     lv_obj_set_style_bg_color(s_pos_marker, lv_color_make(0xFF, 0x9F, 0x0A), 0);
     lv_obj_set_style_bg_opa  (s_pos_marker, LV_OPA_COVER, 0);
     lv_obj_set_style_radius  (s_pos_marker, LV_RADIUS_CIRCLE, 0);
@@ -1126,24 +992,11 @@ static void show_edit(int idx)
      * Bu kompakt yerleşim hint label (y=405) ile çakışmayı önler ve
      * Edit modundaki Delete butonu (y_off -2 → top 408) için yer açar. */
     static const char* day_letters[7] = {"S","M","T","W","T","F","S"};
-#ifdef BOARD_VARIANT_LCD128
-    /* Session 40: 24 px/4 gap (192 px) uçlardaki iki chip'i bezelin altına
-     * sokuyordu (y=208'de görünür kiriş x≈60..180). 20 px/2 gap = 152 px,
-     * y=188..208 → alt kiriş 38..202, chip'ler 44..196 → içeride. */
-    int chip_w  = 20;
-    int chip_g  = 2;
-#else
     int chip_w  = 36;
     int chip_g  = 7;
-#endif
     int total_w = 7 * chip_w + 6 * chip_g;
-#ifdef BOARD_VARIANT_LCD128
-    int chip_y  = 188;
-    int chip_x0 = (240 - total_w) / 2;
-#else
     int chip_y  = 365;
     int chip_x0 = (410 - total_w) / 2;
-#endif
 
     for (int d = 0; d < 7; d++) {
         lv_obj_t* chip = lv_obj_create(s_view_edit);
@@ -1163,11 +1016,7 @@ static void show_edit(int idx)
         lv_obj_t* lbl = lv_label_create(chip);
         lv_obj_set_style_text_color(lbl,
             on ? lv_color_white() : lv_color_make(0x99, 0x99, 0xAA), 0);
-#ifdef BOARD_VARIANT_LCD128
-        lv_obj_set_style_text_font(lbl, &lv_font_montserrat_12, 0);
-#else
         lv_obj_set_style_text_font(lbl, &lv_font_montserrat_16, 0);
-#endif
         lv_obj_center(lbl);
         lv_label_set_text(lbl, day_letters[d]);
 
@@ -1182,17 +1031,9 @@ static void show_edit(int idx)
     if (!alarm_service_slot_used((uint8_t)idx)) {
         lv_obj_t* hint = lv_label_create(s_view_edit);
         lv_obj_set_style_text_color(hint, lv_color_make(0x66, 0x66, 0x77), 0);
-#ifdef BOARD_VARIANT_LCD128
-        /* Session 40: y=405 ekran DIŞIYDI. Chip'lerin altındaki tek satır
-         * (y=212; kiriş y=224'te x=60..180 → kısa metin). */
-        lv_obj_set_style_text_font(hint, &lv_font_montserrat_12, 0);
-        lv_obj_align(hint, LV_ALIGN_TOP_MID, 0, 212);
-        lv_label_set_text(hint, "no day = once");
-#else
         lv_obj_set_style_text_font(hint, &lv_font_montserrat_14, 0);
         lv_obj_align(hint, LV_ALIGN_TOP_MID, 0, 405);
         lv_label_set_text(hint, "(no day = one-shot)");
-#endif
     }
 
     /* Alt: Delete butonu (sadece var olan slot için)
@@ -1200,17 +1041,8 @@ static void show_edit(int idx)
      * Buton 50 px → bottom y=458 (screen 466 max → 8 px güvenlik). */
     if (alarm_service_slot_used((uint8_t)idx)) {
         lv_obj_t* del = lv_button_create(s_view_edit);
-#ifdef BOARD_VARIANT_LCD128
-        /* Session 40: 200×50 buton y=188..238 → yuvarlak ekranın alt
-         * kirişinin dışında VE gün chip'lerinin üstündeydi. Chip'lerin
-         * altında küçük pill (kiriş y=228'de x=83..157 → 72 px sığar). */
-        lv_obj_set_size(del, 72, 18);
-        lv_obj_align(del, LV_ALIGN_TOP_MID, 0, 211);
-        lv_obj_set_ext_click_area(del, 10);
-#else
         lv_obj_set_size(del, 200, 50);
         lv_obj_align(del, LV_ALIGN_BOTTOM_MID, 0, -2);
-#endif
         lv_obj_set_style_radius(del, 25, 0);
         lv_obj_set_style_bg_color(del, lv_color_make(0x33, 0x12, 0x12), 0);
         lv_obj_set_style_bg_color(del, lv_color_make(0x55, 0x18, 0x18), LV_STATE_PRESSED);
@@ -1222,11 +1054,7 @@ static void show_edit(int idx)
 
         lv_obj_t* dlbl = lv_label_create(del);
         lv_obj_set_style_text_color(dlbl, lv_color_make(0xFF, 0x55, 0x55), 0);
-#ifdef BOARD_VARIANT_LCD128
-        lv_obj_set_style_text_font(dlbl, &lv_font_montserrat_12, 0);
-#else
         lv_obj_set_style_text_font(dlbl, &lv_font_montserrat_20, 0);
-#endif
         lv_obj_center(dlbl);
         lv_label_set_text(dlbl, LV_SYMBOL_TRASH " Delete");
     }
@@ -1330,27 +1158,15 @@ static void show_ringing(int idx)
     /* Çalan saat (üst) */
     s_ring_time_lbl = lv_label_create(s_view_ring);
     lv_obj_set_style_text_color(s_ring_time_lbl, lv_color_white(), 0);
-#ifdef BOARD_VARIANT_LCD128
-    /* Session 40: 240 yuvarlak — 48 punto saat, 150×60 çift buton (birbirinin
-     * üstüne biniyordu) AMOLED içindi. Saat 32, butonlar alt alta 112×30. */
-    lv_obj_set_style_text_font(s_ring_time_lbl, &lv_font_montserrat_32, 0);
-    lv_obj_align(s_ring_time_lbl, LV_ALIGN_TOP_MID, 0, 26);
-#else
     lv_obj_set_style_text_font(s_ring_time_lbl, &lv_font_montserrat_48, 0);
     lv_obj_align(s_ring_time_lbl, LV_ALIGN_TOP_MID, 0, 60);
-#endif
     ring_clock_cb(NULL);
 
     /* Etiket (varsa) */
     s_ring_label_lbl = lv_label_create(s_view_ring);
     lv_obj_set_style_text_color(s_ring_label_lbl, lv_color_make(0xFF, 0xCC, 0x88), 0);
-#ifdef BOARD_VARIANT_LCD128
-    lv_obj_set_style_text_font(s_ring_label_lbl, &lv_font_montserrat_14, 0);
-    lv_obj_align(s_ring_label_lbl, LV_ALIGN_TOP_MID, 0, 66);
-#else
     lv_obj_set_style_text_font(s_ring_label_lbl, &lv_font_montserrat_20, 0);
     lv_obj_align(s_ring_label_lbl, LV_ALIGN_TOP_MID, 0, 120);
-#endif
     alarm_t a;
     if (idx >= 0 && alarm_service_get((uint8_t)idx, &a) && a.label[0]) {
         lv_label_set_text(s_ring_label_lbl, a.label);
@@ -1361,26 +1177,16 @@ static void show_ringing(int idx)
     /* Çan ikonu (büyük, animasyonlu) */
     s_ring_bell = lv_label_create(s_view_ring);
     lv_obj_set_style_text_color(s_ring_bell, lv_color_make(0xFF, 0x9F, 0x0A), 0);
-#ifdef BOARD_VARIANT_LCD128
-    lv_obj_set_style_text_font(s_ring_bell, &lv_font_montserrat_44, 0);
-    lv_obj_align(s_ring_bell, LV_ALIGN_TOP_MID, 0, 88);
-#else
     lv_obj_set_style_text_font(s_ring_bell, &lv_font_montserrat_48, 0);
     lv_obj_align(s_ring_bell, LV_ALIGN_CENTER, 0, -20);
-#endif
     lv_obj_set_style_transform_pivot_x(s_ring_bell, LV_PCT(50), 0);
     lv_obj_set_style_transform_pivot_y(s_ring_bell, LV_PCT(50), 0);
     lv_label_set_text(s_ring_bell, LV_SYMBOL_BELL);
 
     /* Snooze butonu (sol-alt) */
     lv_obj_t* snz = lv_button_create(s_view_ring);
-#ifdef BOARD_VARIANT_LCD128
-    lv_obj_set_size(snz, 112, 30);
-    lv_obj_align(snz, LV_ALIGN_TOP_MID, 0, 138);
-#else
     lv_obj_set_size(snz, 150, 60);
     lv_obj_align(snz, LV_ALIGN_BOTTOM_LEFT, 35, -50);
-#endif
     lv_obj_set_style_radius(snz, LV_RADIUS_CIRCLE, 0);
     lv_obj_set_style_bg_color(snz, lv_color_make(0x33, 0x33, 0x44), 0);
     lv_obj_set_style_bg_color(snz, lv_color_make(0x55, 0x55, 0x66), LV_STATE_PRESSED);
@@ -1389,23 +1195,14 @@ static void show_ringing(int idx)
     wear_press_feedback_attach(snz);
     lv_obj_t* slbl = lv_label_create(snz);
     lv_obj_set_style_text_color(slbl, lv_color_white(), 0);
-#ifdef BOARD_VARIANT_LCD128
-    lv_obj_set_style_text_font(slbl, &lv_font_montserrat_14, 0);
-#else
     lv_obj_set_style_text_font(slbl, &lv_font_montserrat_20, 0);
-#endif
     lv_obj_center(slbl);
     lv_label_set_text(slbl, "Snooze");
 
     /* Stop butonu (sağ-alt, parlak turuncu) */
     lv_obj_t* stp = lv_button_create(s_view_ring);
-#ifdef BOARD_VARIANT_LCD128
-    lv_obj_set_size(stp, 112, 30);
-    lv_obj_align(stp, LV_ALIGN_TOP_MID, 0, 174);   /* alt kenar 204: kiriş x=42..198 */
-#else
     lv_obj_set_size(stp, 150, 60);
     lv_obj_align(stp, LV_ALIGN_BOTTOM_RIGHT, -35, -50);
-#endif
     lv_obj_set_style_radius(stp, LV_RADIUS_CIRCLE, 0);
     lv_obj_set_style_bg_color(stp, lv_color_make(0xFF, 0x9F, 0x0A), 0);
     lv_obj_set_style_bg_color(stp, lv_color_make(0xCC, 0x7F, 0x08), LV_STATE_PRESSED);
@@ -1414,11 +1211,7 @@ static void show_ringing(int idx)
     wear_press_feedback_attach(stp);
     lv_obj_t* tlbl = lv_label_create(stp);
     lv_obj_set_style_text_color(tlbl, lv_color_white(), 0);
-#ifdef BOARD_VARIANT_LCD128
-    lv_obj_set_style_text_font(tlbl, &lv_font_montserrat_14, 0);
-#else
     lv_obj_set_style_text_font(tlbl, &lv_font_montserrat_20, 0);
-#endif
     lv_obj_center(tlbl);
     lv_label_set_text(tlbl, "Stop");
 

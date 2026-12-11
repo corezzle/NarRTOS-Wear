@@ -55,3 +55,8 @@ void i2c_bus_lock(void);
 void i2c_bus_unlock(void);
 /* SDA/SCL gpio_reset_pin ile bozulduysa I2C çevre birimine yeniden bağla. */
 esp_err_t i2c_bus_reattach_pins(void);
+
+/** Teshis: I2C hizini calisirken degistirir (Hz). Kayitli cihazlar yeni hizla yeniden eklenir. */
+void i2c_bus_set_speed_hz(uint32_t hz);
+uint32_t i2c_bus_get_speed_hz(void);
+

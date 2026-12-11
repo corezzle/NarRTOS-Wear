@@ -132,5 +132,14 @@ void axp2101_charge_thermal_guard(void);
  */
 esp_err_t axp2101_soft_power_off(void);
 
+/** Güç tuşu uzun basış kesmesi geldi mi? (REG 0x49 bit2; okununca temizlenir) */
+bool axp2101_pkey_long_pressed(void);
+/** 2026-12-05: uzun basış bitini temizlemeden oku / temizle; PWRON > 10 sn donanım kapatmasını aç. */
+bool      axp2101_pkey_long_pending(void);
+bool      axp2101_pkey_short_pressed(void);
+void      axp2101_power_reasons(uint8_t* on_src, uint8_t* off_src);   /* REG 0x20 / 0x21 */   /* PWRON kısa basış (okur + temizler) */
+void      axp2101_pkey_long_clear(void);
+esp_err_t axp2101_pwron_hard_off_enable(void);
+
 /* PMIC çip sıcaklığı (°C). ADC kanalını gerekirse açar. */
 esp_err_t axp2101_get_die_temp(float* out_c);

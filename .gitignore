@@ -64,3 +64,7 @@ docs/video/*/renders/
 
 # HyperFrames önizleme küçük resim önbelleği
 .thumbnails/
+.vscode/settings.json
+
+# Deney ortamlarının üretilen sdkconfig dosyası (sdkconfig.onbellek.defaults + ana sdkconfig)
+sdkconfig.nar_esp32s3_saat_onbellek

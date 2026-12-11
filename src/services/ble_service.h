@@ -63,6 +63,14 @@ esp_err_t ble_service_clear_bonds(void);
 
 ble_state_t ble_service_get_state(void);
 uint16_t    ble_service_get_conn_handle(void);   /* 0xFFFF = no connection */
+/** Ekran kapalıyken seyrek bağlantı aralığı iste (true) / ekran açıkken hızlıya dön (false). */
+void        ble_service_set_low_power(bool low);
+/** Pil profili: ekran kapalıyken istenecek bağlantı aralığı (ms) ve olay atlama; 0 = telefonun varsayılanı. */
+void        ble_service_set_lp_params(uint16_t itvl_ms, uint8_t latency);
+/** Son BLE kopmaları (zaman, HCI nedeni, USB/pil). */
+void        ble_service_disc_log(char* out, size_t n);
+/** Açılışta bir kez: sıfırlanma nedenini RTC kaydına ekler. */
+void        ble_service_note_boot(void);
 
 void ble_service_set_state_cb(ble_state_cb_t cb, void* user_data);
 void ble_service_set_connection_cb(ble_connected_cb_t   on_connect,
@@ -72,6 +80,10 @@ void ble_service_set_connection_cb(ble_connected_cb_t   on_connect,
 /* Bağlı cihazın görünür adı (eğer pairing sırasında okunduysa).
  * NULL = bilinmiyor. Pointer kısa ömürlü — UI hemen kopyalasın. */
 const char* ble_service_get_peer_name(void);
+
+/** 2026-12-10: kullanıcı Bluetooth tercihi (kalıcı). Kapalıyken bağlantı kesilir, reklam yapılmaz. */
+bool ble_service_user_enabled(void);
+void ble_service_set_user_enabled(bool on);
 
 #ifdef __cplusplus
 }

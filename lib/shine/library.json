@@ -1,0 +1,7 @@
+{
+  "name": "shine",
+  "version": "0.0.0+1fbbe00843feece1166cc06b6599b91c5401edfa",
+  "description": "Shine fixed-point MP3 encoder (https://github.com/toots/shine, commit 1fbbe00843feece1166cc06b6599b91c5401edfa). LGPL-2 (COPYING). Değiştirilmeden kopyalandı.",
+  "license": "LGPL-2.0-or-later",
+  "build": { "flags": ["-O2", "-DSHINE_NO_ENVIRONMENT", "-Wno-unused-parameter", "-Wno-sign-compare", "-Wno-error", "-Wno-incompatible-pointer-types"], "srcDir": "src", "includeDir": "src" }
+}

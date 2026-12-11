@@ -1,3 +1,4 @@
+#include "sistem_bildirim.h"   /* 2026-12-10 */
 #include "wifi_service.h"
 
 #include "../core/os_config.h"
@@ -23,10 +24,8 @@
  * esp_wifi_start()'tan SONRA çağrılmalı (öncesinde ESP_ERR_WIFI_NOT_STARTED). */
 static inline void wifi_apply_board_tx_limit(void)
 {
-#ifdef BOARD_VARIANT_NAR
     esp_err_t e = esp_wifi_set_max_tx_power(52);   /* birim 0.25 dBm → 13 dBm */
     if (e != ESP_OK) ESP_LOGW("WiFiSvc", "TX guc siniri ayarlanamadi: %s", esp_err_to_name(e));
-#endif
 }
 
 static const char* TAG = "WiFiSvc";
@@ -42,6 +41,9 @@ static EventGroupHandle_t s_wifi_event_group = NULL;
 static bool s_initialized = false;
 static int s_retry_count = 0;
 static volatile bool s_scan_only = false;
+/* 2026-12-07 oda bulma: istasyon bağlantısı isteniyor mu (Ayarlar Wi-Fi / kart Wi-Fi denemesi). Konum taraması bittiğinde
+ * Wi-Fi'yi yalnız kimse bağlantı istemiyorsa kapatır (wifi_service_idle_stop). */
+static volatile bool s_sta_wanted = false;
 
 static esp_event_handler_instance_t s_instance_any = NULL;
 static esp_event_handler_instance_t s_instance_ip  = NULL;
@@ -77,6 +79,12 @@ static void wifi_event_handler(void* arg, esp_event_base_t event_base,
             xEventGroupClearBits(s_wifi_event_group, WIFI_FAIL_BIT);
         }
         ESP_LOGI(TAG, "WiFi connected (got IP)");
+        {   /* 2026-12-10: bağlandı bildirimi (ağ adıyla) */
+            wifi_ap_record_t ap = {};
+            char m[48] = "Wi-Fi";
+            if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK && ap.ssid[0]) snprintf(m, sizeof m, "%s", (const char*)ap.ssid);
+            sistem_bildirim(SISTEM_BILDIRIM_WIFI, "nar.wifi", "Wi-Fi connected", m);
+        }
     }
 }
 
@@ -144,7 +152,19 @@ void wifi_service_init(void)
     s_initialized = true;
 }
 
+/* 2026-12-09 (kullanıcı: "MQTT açıkken Wi-Fi'ya bağlanmıyor"): konum taraması hızlı kipte (3 sn) bağlanma denemesini
+ * yarıda kesiyordu ("connect fail, apply reconnect coex policy"). Bağlanma sürerken tarama yapılmaz. */
+static volatile bool s_baglaniyor = false;
+bool wifi_service_connecting(void) { return s_baglaniyor; }
+static esp_err_t wifi_service_connect_ic(uint32_t timeout_ms);
 esp_err_t wifi_service_connect(uint32_t timeout_ms)
+{
+    s_baglaniyor = true;
+    const esp_err_t e = wifi_service_connect_ic(timeout_ms);
+    s_baglaniyor = false;
+    return e;
+}
+static esp_err_t wifi_service_connect_ic(uint32_t timeout_ms)
 {
     wifi_service_init();
 
@@ -181,9 +201,11 @@ esp_err_t wifi_service_connect(uint32_t timeout_ms)
     }
     (void)have_creds;
 
+    s_sta_wanted = true;
     esp_err_t ret = esp_wifi_start();
     if (ret != ESP_OK && ret != ESP_ERR_WIFI_CONN) {
         ESP_LOGE(TAG, "esp_wifi_start failed: %s", esp_err_to_name(ret));
+        s_sta_wanted = false;
         return ret;
     }
     wifi_apply_board_tx_limit();
@@ -200,6 +222,10 @@ esp_err_t wifi_service_connect(uint32_t timeout_ms)
     if (bits & WIFI_CONNECTED_BIT) {
         return ESP_OK;
     }
+    s_sta_wanted = false;   /* 2026-12-07: bağlanamadı → konum taraması Wi-Fi'yi kapatabilir */
+    /* 2026-12-10: bağlanamayınca radyo açık bırakılmaz (pil testi 10a: Wi-Fi güç kilidi %13). Tarama / AP sayfası /
+     * başka bir bağlantı isteği varsa wifi_service_idle_stop dokunmaz. */
+    (void)wifi_service_idle_stop();
 
     if (bits & WIFI_FAIL_BIT) {
         return ESP_FAIL;
@@ -210,6 +236,7 @@ esp_err_t wifi_service_connect(uint32_t timeout_ms)
 
 void wifi_service_disconnect(void)
 {
+    s_sta_wanted = false;
     if (!s_initialized) return;
     esp_wifi_disconnect();
     esp_wifi_stop();
@@ -310,6 +337,7 @@ static void wifi_scan_task(void* arg)
 
 void wifi_service_scan_async(wifi_scan_cb_t cb, void* user_data)
 {
+    wifi_service_init();   /* 2026-12-05: Wi-Fi açılışta başlatılmıyorsa (NAR_WIFI_LAZY) ilk kullanımda */
     /* cancel any in-flight scan before starting a new one */
     if (s_scan_task != NULL)
     {
@@ -391,6 +419,62 @@ esp_err_t wifi_service_scan_bssids(wifi_bssid_ap_t* out, uint8_t max, uint8_t* o
     return ESP_OK;
 }
 
+/* 2026-12-06 konum demo: tek kanal (0 = hepsi) ham tarama, en çok *n kayıt. Bloklayıcı; kendi görevinden çağır. */
+esp_err_t wifi_service_scan_records(wifi_ap_record_t* recs, uint16_t* n, uint8_t channel)
+{
+    if (!recs || !n || !*n) return ESP_ERR_INVALID_ARG;
+    wifi_service_init();
+    if (!s_initialized) { *n = 0; return ESP_ERR_INVALID_STATE; }
+    if (s_scan_task != NULL) { *n = 0; return ESP_ERR_INVALID_STATE; }
+    s_scan_only = true;
+    esp_wifi_start();
+    wifi_apply_board_tx_limit();
+    wifi_scan_config_t cfg = {};
+    cfg.scan_type = WIFI_SCAN_TYPE_ACTIVE;   /* tarama süresi coex-güvenli varsayılan (BLE açık) */
+    cfg.channel = channel;
+    esp_err_t err = esp_wifi_scan_start(&cfg, true);
+    if (err == ESP_OK) err = esp_wifi_scan_get_ap_records(n, recs);
+    else *n = 0;
+    s_scan_only = false;
+    return err;
+}
+
+/* 2026-12-07 oda bulma (location_service): kanal maskesiyle (bit n = kanal n; 0 = hepsi) ham tarama. Tarama süresi
+ * coex-güvenli varsayılan (BLE açık; kanal başına en çok 120 ms, esp_wifi_types_generic.h
+ * WIFI_ACTIVE_SCAN_MAX_DEFAULT_TIME). Wi-Fi AP kipindeyse (yüz / kart yükleme sayfası) dokunmaz. Bloklayıcı. */
+esp_err_t wifi_service_scan_mask(wifi_ap_record_t* recs, uint16_t* n, uint16_t ch_mask)
+{
+    if (!recs || !n || !*n) return ESP_ERR_INVALID_ARG;
+    wifi_service_init();
+    if (!s_initialized || s_scan_task != NULL || s_baglaniyor) { *n = 0; return ESP_ERR_INVALID_STATE; }
+    wifi_mode_t mode = WIFI_MODE_NULL;
+    esp_wifi_get_mode(&mode);
+    if (mode == WIFI_MODE_AP) { *n = 0; return ESP_ERR_INVALID_STATE; }
+    if (mode == WIFI_MODE_NULL) esp_wifi_set_mode(WIFI_MODE_STA);
+    s_scan_only = true;
+    esp_wifi_start();
+    wifi_apply_board_tx_limit();
+    wifi_scan_config_t cfg = {};
+    cfg.scan_type = WIFI_SCAN_TYPE_ACTIVE;
+    cfg.channel = 0;
+    cfg.channel_bitmap.ghz_2_channels = (uint16_t)(ch_mask & 0x7FFE);
+    esp_err_t err = esp_wifi_scan_start(&cfg, true);
+    if (err == ESP_OK) err = esp_wifi_scan_get_ap_records(n, recs);
+    else *n = 0;
+    s_scan_only = false;
+    return err;
+}
+
+bool wifi_service_ready(void) { return s_initialized; }
+
+bool wifi_service_idle_stop(void)
+{
+    if (!s_initialized || s_sta_wanted || wifi_service_is_connected() || s_scan_task != NULL) return false;
+    wifi_mode_t mode = WIFI_MODE_NULL;
+    if (esp_wifi_get_mode(&mode) == ESP_OK && mode == WIFI_MODE_AP) return false;   /* AP sayfası açık */
+    return esp_wifi_stop() == ESP_OK;
+}
+
 /* ── Connect to a specific AP ───────────────────────────────────────────── */
 
 typedef struct {
@@ -405,6 +489,7 @@ static void wifi_connect_ap_task(void* arg)
     wifi_connect_args_t* a = (wifi_connect_args_t*)arg;
 
     wifi_service_init();
+    s_sta_wanted = true;
 
     /* Hard-stop any current connection first */
     esp_wifi_disconnect();
@@ -447,6 +532,7 @@ static void wifi_connect_ap_task(void* arg)
         pdMS_TO_TICKS(15000));
 
     bool ok = (bits & WIFI_CONNECTED_BIT) != 0;
+    if (!ok) s_sta_wanted = false;
     ESP_LOGI("WiFiSvc", "connect_to_ap '%s' → %s", a->ssid, ok ? "OK" : "FAIL");
 
     if (a->cb) a->cb(ok, a->user_data);
@@ -457,6 +543,7 @@ static void wifi_connect_ap_task(void* arg)
 void wifi_service_connect_to_ap(const char* ssid, const char* password,
                                  wifi_connect_result_cb_t cb, void* user_data)
 {
+    wifi_service_init();   /* 2026-12-05: Wi-Fi açılışta başlatılmıyorsa (NAR_WIFI_LAZY) ilk kullanımda */
     wifi_connect_args_t* a =
         (wifi_connect_args_t*)malloc(sizeof(wifi_connect_args_t));
     if (!a) { if (cb) cb(false, user_data); return; }

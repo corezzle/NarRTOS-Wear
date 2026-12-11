@@ -1,0 +1,11 @@
+# 2026-12-07 deney (ui/cizim-seritli): önbellek büyütme. Yalnız env:nar_esp32s3_saat_onbellek kullanır; ana
+# sdkconfig.nar_esp32s3_saat'in üstüne bindirilir. Kod ve rodata PSRAM'den koştuğu için (SPIRAM_FETCH_INSTRUCTIONS /
+# SPIRAM_RODATA) I-önbellek ıskalaması PSRAM bant genişliğini çizimle paylaşır.
+# Bedel: I 16→32 KB = 16 KB, D 32→64 KB = 32 KB iç SRAM (toplam ~48 KB daha az iç RAM).
+# S3'te I-önbellek satırı en çok 32 B (IDF 5.5 Kconfig); 64 B satır yalnız D-önbellekte.
+CONFIG_ESP32S3_INSTRUCTION_CACHE_32KB=y
+# CONFIG_ESP32S3_INSTRUCTION_CACHE_16KB is not set
+CONFIG_ESP32S3_DATA_CACHE_64KB=y
+# CONFIG_ESP32S3_DATA_CACHE_32KB is not set
+CONFIG_ESP32S3_DATA_CACHE_LINE_64B=y
+# CONFIG_ESP32S3_DATA_CACHE_LINE_32B is not set

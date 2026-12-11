@@ -47,6 +47,18 @@ typedef struct {
 
 esp_err_t wifi_service_scan_bssids(wifi_bssid_ap_t* out, uint8_t max, uint8_t* out_count);
 
+/* 2026-12-06 konum demo: tek kanal (0 = hepsi) ham tarama; *n giriş: kapasite, çıkış: bulunan. */
+#include <esp_wifi_types.h>
+esp_err_t wifi_service_scan_records(wifi_ap_record_t* recs, uint16_t* n, uint8_t channel);
+/* 2026-12-07 oda bulma: kanal maskesi (bit n = kanal n, 0 = hepsi) ile tek tarama. */
+esp_err_t wifi_service_scan_mask(wifi_ap_record_t* recs, uint16_t* n, uint16_t ch_mask);
+/* Wi-Fi sürücüsü başlatıldı mı (NAR_WIFI_LAZY: ilk kullanımda ~40-58 KB iç RAM alır). */
+bool wifi_service_ready(void);
+/* 2026-12-09: kayıtlı ağa bağlanma denemesi sürüyor (konum taraması bu sürede atlanır) */
+bool wifi_service_connecting(void);
+/* Kimse istasyon bağlantısı istemiyor, bağlı değil, UI taraması yok ve AP kipi değilse esp_wifi_stop. Durdurduysa true. */
+bool wifi_service_idle_stop(void);
+
 /* ── Connect to a specific AP ───────────────────────────────────────────── */
 
 /**

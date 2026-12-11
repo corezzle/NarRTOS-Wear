@@ -13,10 +13,15 @@
  *   - Second hand is 2 px wide (thin, like the reference).
  */
 
+#include "../../services/power_service.h"
+#include "nar_draw_buf.h"   /* 2026-12-08: hizasız veri uyarısı olmadan */
 #include "watchface_app.h"
+#include "../launcher/launcher_app.h"
 #include "../../core/app_manager.h"
 #include "../../services/ui_service.h"
 #include "../../services/face_upload_service.h"
+#include "../../services/sleep_summary.h"
+#include "../../services/activity_service.h"
 #include "../../services/gallery_service.h"
 #include "../../../include/wear_motion.h"
 #include <lvgl.h>
@@ -30,12 +35,17 @@
 #include <ctype.h>
 #include <string.h>
 #include <esp_heap_caps.h>
+#include <esp_attr.h>
 
-#include "../../assets/corezzle_logo_a8_140.h"
 #include "../../assets/partly_cloud_icon.h"
 #include "../../assets/running_man_icon.h"
 #include "../../assets/weather_icon.h"
 #include "../../services/weather_service.h"
+#include "../../services/notification_store.h"
+#include "../../services/notif_prefs.h"   /* 2026-12-07: bildirim noktası */
+#include "face_modular.h"
+#include "../../services/kompozitor.h"   /* 2026-12-07: seçici kayması kompozitörde (NAR_SECICI_KOMP) */
+#include <nvs.h>   /* 2026-12-06: Outputs (sahte IO) yerine Modular kadran */
 
 #ifndef LV_SYMBOL_CLOUD
 #define LV_SYMBOL_CLOUD "\xef\x83\x82"
@@ -58,43 +68,37 @@ LV_FONT_DECLARE(lv_font_rubik_black_180);
  * Bu kart için Rubik-Black.ttf'den rakam-only 100px/64px üretildi
  * (npx lv_font_conv, sadece 0-9 → ~200KB flash). AMOLED dalı orijinal
  * fontların birebir aynısını kullanır. */
-#ifdef BOARD_VARIANT_LCD128
-LV_FONT_DECLARE(lv_font_rubik_black_100);
-LV_FONT_DECLARE(lv_font_rubik_black_64);
-LV_FONT_DECLARE(lv_font_nunito_extrabold_30);
-#define DGT_FONT_MAIN   (&lv_font_rubik_black_100)   /* 280 karşılığı */
-#define DGT_FONT_MID    (&lv_font_rubik_black_100)   /* 220 karşılığı */
-#define DGT_FONT_SMALL  (&lv_font_rubik_black_64)    /* 180 karşılığı */
-#define DGT_FONT_SEL    (&lv_font_rubik_black_64)    /* 160 (selector) karşılığı */
-#define DGT_THUMB_FONT  (&lv_font_rubik_black_64)    /* thumb çizimi */
-#else
 #define DGT_FONT_MAIN   (&lv_font_rubik_black_280)
 #define DGT_FONT_MID    (&lv_font_rubik_black_220)
 #define DGT_FONT_SMALL  (&lv_font_rubik_black_180)
 #define DGT_FONT_SEL    (&lv_font_rubik_black_160)
 #define DGT_THUMB_FONT  (&lv_font_rubik_black_160)
-#endif
 
 /* Selector UI fontu (başlık + Edit). 240 ekranda 24px oransal büyük kalıyor. */
-#ifdef BOARD_VARIANT_LCD128
-#define SEL_UI_FONT   (&lv_font_montserrat_16)
-#else
 #define SEL_UI_FONT   (&lv_font_montserrat_24)
-#endif
 
 typedef enum {
     FACE_ANALOG     = 0,
     FACE_DIGITAL    = 1,
     FACE_ACTIVITY   = 2,
     FACE_IO_CONTROL = 3,   // v1.2.1: 2 mock toggle face (IO15/IO14 control panel)
-    FACE_CUSTOM_0   = 4,   // (shifted from 3) uploaded custom image, slot 0
-    FACE_CUSTOM_1   = 5,   // (shifted from 4) uploaded custom image, slot 1
-    FACE_NEW        = 6,   // (shifted from 5) virtual "add new" card
-    FACE_SLOT_COUNT        // total array capacity (7)
+    FACE_ULTRA      = 4,   // 2026-12-06: Modular ailesi (face_modular.cpp çeşit 1)
+    FACE_GOLDEN     = 5,   //   çeşit 2
+    FACE_READY      = 6,   //   çeşit 3
+    FACE_LOCATION   = 7,   // 2026-12-07: Location (Apple Ultra "GPS" düzeni) — çeşit 4
+    FACE_CUSTOM_0   = 8,   // uploaded custom image, slot 0
+    FACE_CUSTOM_1   = 9,   // uploaded custom image, slot 1
+    FACE_NEW        = 10,  // virtual "add new" card
+    FACE_SLOT_COUNT        // total array capacity (11)
 } face_index_t;
 
-#define FACE_COUNT         4   // built-in: analog, digital, activity, io_control
-#define FACE_BUILTIN_COUNT 4
+#define FACE_COUNT         8   // built-in: analog, digital, activity, modular, ultra, golden, readiness, location
+#define FACE_BUILTIN_COUNT 8
+/* 2026-12-06: FACE_IO_CONTROL..FACE_LOCATION = face_modular.cpp çeşitleri 0..4 (tek katman) */
+static inline bool face_is_mod(int i) { return i >= FACE_IO_CONTROL && i <= FACE_LOCATION; }
+/* 2026-12-07: anlık görüntü dizileri seçicideki en büyük dizine göre (yerleşik + en çok FACE_UPLOAD_MAX_SLOTS özel).
+ * Eski boyut FACE_SLOT_COUNT (10) 3. özel kadranın ötesinde taşıyordu; Location eklenince sınır 2 olacaktı. */
+#define FACE_SNAP_CAP (FACE_BUILTIN_COUNT + FACE_UPLOAD_MAX_SLOTS + 1)
 
 typedef enum {
     MODE_NORMAL = 0,
@@ -118,8 +122,6 @@ static void update_digital_labels(const struct tm *ti);
 static void update_activity_labels(const struct tm *ti);
 static void update_io_control_labels(const struct tm *ti);   /* v1.2.1 */
 static void build_io_control_layer(void);
-static void io_toggle_clicked_cb(lv_event_t* e);
-static void draw_io_control_thumb(lv_layer_t*, int32_t, int32_t, int32_t, int32_t, float);
 static void set_face_index(face_index_t idx);
 static void selector_apply_pose(void);
 static inline bool face_is_custom(int idx);
@@ -134,61 +136,47 @@ static void draw_digital_thumb(lv_layer_t*, int32_t, int32_t, int32_t, int32_t, 
 static void draw_activity_thumb(lv_layer_t*, int32_t, int32_t, int32_t, int32_t, float);
 static void draw_new_thumb(lv_layer_t*, int32_t, int32_t, int32_t, int32_t, float);
 static void freeze_frame(void);
+#if defined(NOTIF_SHEET) && NOTIF_SHEET
+#define NOTIF_SHEET_ON 1
+#else
+#define NOTIF_SHEET_ON 0
+#endif
 static void cc_open(void);
 static void cc_close(void);
-static void*    s_snap_raw_ptr[FACE_SLOT_COUNT] = {};
+static void*    s_snap_raw_ptr[FACE_SNAP_CAP] = {};
+
+/* 2026-12-07 (seçici kompozitörü): seçici pozunun SAF hesabı (LVGL nesnesine yazmaz). selector_apply_pose /
+ * update_selector_ui ve kompozitör karesi (sk_kare) aynı işlevi kullanır → konumlar birebir aynı. */
+typedef struct {
+    int   merkez;          /* ortadaki kart (selector_apply_pose'da s_face_index olur) */
+    float x_off;           /* s_draw_x_off */
+    int   sol, sag;        /* en yakın sol / sağ kart; yoksa -1 (d = -99 / +99, çizilmez) */
+    float sol_d, sag_d;
+} sec_poz_t;
+static void sec_poz_hesapla(float vpos, float merkez_vpos, sec_poz_t* p);
+
+/* Seçici kompozitör sahnesi (aşağıda, anim_timer_cb'den önce) */
+#if NAR_KOMPOZITOR && NAR_SECICI_KOMP
+#define SK 1
+static bool s_sk_on = false;            /* seçici kayması şu an kompozitörde (LVGL çizmiyor) */
+static void sk_hazirla(void);
+static void sk_serbest(void);
+static void sk_durdur(void);
+static bool sk_ciz(void);
+#else
+#define SK 0
+#endif
 
 // ─── Layout constants ─────────────────────────────────────────────────────────
-#ifdef BOARD_VARIANT_LCD128
-/* 1.28" 240×240 yuvarlak LCD (GC9A01) için ölçeklenmiş kadran geometrisi.
- * Oranlar 410×502 orijinalinden ~0.55-0.58 ölçekle türetildi; el uzunlukları
- * yarıçap (120) içinde kalacak şekilde kırpıldı. AMOLED build'ı bu bloğu
- * hiç görmez (#else dalı birebir orijinal). */
-#define SCR_W  240
-#define SCR_H  240
-#define SAFE_INSET 4
-
-// Yuvarlak panel → tick ring tam daire
-#define CORNER_R   120
-
-#define TICK_MARGIN  2
-#define TICK_LEN_HR  16
-#define TICK_LEN_MIN 7
-#define TICK_W_HR    6
-#define TICK_W_MIN   2
-
-#define H_TIP    70
-#define H_TAIL   10
-#define H_OW      6
-
-#define M_TIP   100
-#define M_TAIL    8
-#define M_OW      4
-
-#define S_TIP    92
-#define S_TAIL   18
-#define S_W       1
-
-#define CAP_R_OUT  6
-#define CAP_R_IN   3
-
-#define CENTER_Y_ADJ 0
-#define LOGO_Y_GAP   10
-
-/* Logo blit ölçeği (256 = %100). 140px asset → %62 ≈ 87px genişlik.
- * Cihaz testi: %50 küçük, %100 taşkın — %62 dengeli. */
-#define LOGO_SCALE_256 160
-
-#define NOTIF_R    4
-#define NOTIF_Y_OFF (TICK_MARGIN + TICK_LEN_HR + NOTIF_R + 4)
-#else
 #define SCR_W  410
 #define SCR_H  502
 #define SAFE_INSET 6  /* visible safe area inset */
 
 // Rounded-rect corner radius for the tick ring
 // (should roughly match the physical display glass corner radius)
-#define CORNER_R   72
+/* 2026-12-06: panel köşe yarıçapı datasheet'ten 112 px (Disen DS0198); tik yolu SAFE_INSET (6) içeride →
+ * 112 - 6 = 106 ile panelle eş merkezli. Eski 72'de köşe tik uçları görünmeyen köşeye ~2 px taşıyordu. */
+#define CORNER_R   106
 
 // Tick geometry
 #define TICK_MARGIN  4     /* px inside screen edge to outer tick end */
@@ -222,13 +210,33 @@ static void*    s_snap_raw_ptr[FACE_SLOT_COUNT] = {};
 // Notification dot (12 o'clock, just below inner tick edge)
 #define NOTIF_R    5
 #define NOTIF_Y_OFF (TICK_MARGIN + TICK_LEN_HR + NOTIF_R + 5)
-#endif /* BOARD_VARIANT_LCD128 */
 
 // ─── State ───────────────────────────────────────────────────────────────────
 static lv_obj_t*   s_face  = NULL;
 static lv_timer_t* s_timer = NULL;          /* 30 ms — anim_timer_cb (hand motion, selector) */
 static lv_timer_t* s_minute_timer = NULL;   /* v1.2.2: 500 ms — minute-gated invalidate (digital/io_control) */
-static face_index_t s_face_index = FACE_ANALOG;
+static face_index_t s_face_index = FACE_LOCATION;   /* 2026-12-07 kullanıcı: varsayılan kadran Location (NVS seçimi yoksa) */
+/* 2026-12-06: seçili yerleşik kadran NVS'te ("wface"/"idx"); yeniden başlatmada analog'a dönmesin */
+static int  s_face_saved = -1;
+static bool s_face_loaded = false;
+static void face_pref_load(void)
+{
+    if (s_face_loaded) return;
+    s_face_loaded = true;
+    nvs_handle_t h; uint8_t v = 0;
+    if (nvs_open("wface", NVS_READONLY, &h) == ESP_OK) {
+        if (nvs_get_u8(h, "idx", &v) == ESP_OK && v < FACE_BUILTIN_COUNT) { s_face_index = (face_index_t)v; s_face_saved = v; }
+        nvs_close(h);
+    }
+}
+static void face_pref_save_if_changed(void)
+{
+    if ((int)s_face_index == s_face_saved || (int)s_face_index >= FACE_BUILTIN_COUNT) return;
+    nvs_handle_t h;
+    if (nvs_open("wface", NVS_READWRITE, &h) != ESP_OK) return;
+    nvs_set_u8(h, "idx", (uint8_t)s_face_index); nvs_commit(h); nvs_close(h);
+    s_face_saved = (int)s_face_index;
+}
 static face_mode_t  s_face_mode  = MODE_NORMAL;
 static lv_obj_t*    s_digital_layer = NULL;
 static lv_obj_t*    s_digital_top = NULL;
@@ -297,9 +305,6 @@ static bool         s_cc_open = false;
 static bool         s_cc_drag_active = false;
 static int16_t      s_cc_drag_start_y = 0;
 static int64_t      s_cc_drag_suppress_until_us = 0;
-static int32_t      s_logo_center_x = 0;
-static int32_t      s_logo_min_y = 0;
-static bool         s_logo_metrics_ready = false;
 static bool         s_sel_down = false;
 static bool         s_sel_swiped_recent = false;
 static bool         s_sel_swipe_just_changed = false;
@@ -353,11 +358,7 @@ static constexpr float SEL_SNAP_DURATION_S = 0.28f;
 // CARD_SCALE: all cards same size (no squeeze/deform)
 // CARD_W = 410*0.68 = 279, GAP = 10  → adjacent peek = (205 - 279/2 - 10) = 56px = 20%
 static constexpr float SEL_CARD_SCALE   = 0.68f;
-#ifdef BOARD_VARIANT_LCD128
-static constexpr float SEL_CARD_SPACING = 178.0f;  // CARD_W(240*0.68=163) + GAP(15)
-#else
 static constexpr float SEL_CARD_SPACING = 305.0f;  // CARD_W(279) + GAP(26) — ~13px each side
-#endif
 static constexpr float SEL_SCALE_MIN    = SEL_CARD_SCALE;
 static constexpr float SEL_SCALE_MAX    = SEL_CARD_SCALE;
 
@@ -383,8 +384,9 @@ static face_index_t s_frame_center     = FACE_ANALOG;
 #define SNAP_W  ((int32_t)(SCR_W * SEL_CARD_SCALE))   // 279
 #define SNAP_H  ((int32_t)(SCR_H * SEL_CARD_SCALE))   // 341
 
-static lv_draw_buf_t s_snap_buf_obj[FACE_SLOT_COUNT];
-static bool          s_snap_valid[FACE_SLOT_COUNT] = {};
+static lv_draw_buf_t s_snap_buf_obj[FACE_SNAP_CAP];
+static bool          s_snap_valid[FACE_SNAP_CAP] = {};
+static bool          s_snap_eski[FACE_SNAP_CAP] = {};   /* 2026-12-08: görüntü var ama tazelenecek (saat değişmiş olabilir) */
 
 // ─── Custom image faces (PSRAM, not persistent) ───────────────────────────────
 static int           s_custom_face_count = 0;    // 0, 1, or 2
@@ -585,7 +587,7 @@ static int custom_slot_for_face(int idx)
     return s_custom_slot_map[rel];
 }
 
-// ── Analog static base (full-size pre-render: bg + ticks + logo, NO hands) ─────
+// ── Analog static base (full-size pre-render: bg + ticks, NO hands) ──────────────
 // Built once on on_start(), freed on on_stop(). Reduces per-frame analog cost ~12×.
 static lv_draw_buf_t s_base_buf;
 static void*         s_base_raw   = NULL;
@@ -593,8 +595,30 @@ static bool          s_base_valid = false;
 
 // Freeze current layout into frame-stable copies before every lv_obj_invalidate call.
 // Prevents mid-frame tearing caused by partial-render strips seeing different x_off.
+/* 2026-12-07 (seçici hızı): son geçersiz kılınan seçici karesinin imzası. anim_timer_cb (16 ms) eskiden her tick'te
+ * tam ekranı geçersiz kılıyordu; artık imza değişmediyse (kartlar / başlık / silme göstergesi piksel düzeyinde aynı)
+ * hiç çizim istenmez → seçici hareketsizken ekran boşta kalır. İmza piksele yuvarlanmış konumdan üretilir. */
+static uint32_t s_frame_sig = 0;
+static uint32_t selector_pose_sig_(void)
+{
+    uint32_t h = 2166136261u;                                   /* FNV-1a */
+    auto mix = [&](int32_t v) { h = (h ^ (uint32_t)v) * 16777619u; };
+    mix((int32_t)roundf(s_draw_x_off));
+    mix((int32_t)roundf(s_draw_y_off));
+    mix((int32_t)s_face_index);
+    mix((int32_t)s_left_card_face);
+    mix((int32_t)s_right_card_face);
+    mix((int32_t)roundf(s_left_card_d * SEL_CARD_SPACING));
+    mix((int32_t)roundf(s_right_card_d * SEL_CARD_SPACING));
+    mix((int32_t)roundf(s_sel_delete_reveal * 255.0f));         /* silme kaldırma payı + çöp kutusu */
+    mix(s_sel_delete_mode ? 1 : 0);
+    mix(s_custom_face_count);
+    return h;
+}
+
 static void freeze_frame(void)
 {
+    s_frame_sig          = selector_pose_sig_();
     s_frame_x_off        = s_draw_x_off;
     s_frame_left_d       = s_left_card_d;
     s_frame_right_d      = s_right_card_d;
@@ -762,7 +786,11 @@ static const char* selector_face_name(int idx)
         case FACE_ANALOG:     return "Analog";
         case FACE_DIGITAL:    return "Digital";
         case FACE_ACTIVITY:   return "Activity";
-        case FACE_IO_CONTROL: return "Outputs";    /* v1.2.1: yeni built-in face */
+        case FACE_IO_CONTROL: return "Modular";    /* v1.2.1: yeni built-in face */
+        case FACE_ULTRA:      return "Ultra";
+        case FACE_GOLDEN:     return "Golden Hour";
+        case FACE_READY:      return "Readiness";
+        case FACE_LOCATION:   return "Location";
         default:
             if (idx == face_new_idx()) return "New";
             return "Face";
@@ -857,6 +885,43 @@ static void selector_remove_current_custom(void)
     s_sel_delete_mode = false;
 }
 
+/* 2026-12-07 (seçici hızı): LVGL 9.2'de lv_obj_remove_flag(HIDDEN) görünür nesnede de lv_obj_invalidate çağırır
+ * (lv_obj.c). Seçici her tick'te bayrak/metin "tazeliyordu" → hareketsizken bile sürekli çizim. Yalnız değişince. */
+static inline void obj_set_hidden_(lv_obj_t* o, bool hide)
+{
+    if (!o || lv_obj_has_flag(o, LV_OBJ_FLAG_HIDDEN) == hide) return;
+    if (hide) lv_obj_add_flag(o, LV_OBJ_FLAG_HIDDEN);
+    else      lv_obj_clear_flag(o, LV_OBJ_FLAG_HIDDEN);
+}
+static inline void label_set_text_if_changed_(lv_obj_t* l, const char* t)
+{
+    if (!l || !t) return;
+    const char* cur = lv_label_get_text(l);
+    if (cur && strcmp(cur, t) == 0) return;
+    lv_label_set_text(l, t);
+}
+
+/* 2026-12-07 (seçici kompozitörü): başlık y ve Edit düğmesi dikdörtgeni — update_selector_ui'deki hesabın aynısı
+ * (LVGL'e yazmaz). x_off: roundf(s_draw_x_off). */
+static void sec_ui_geo(int32_t x_off, int32_t* title_y, int32_t* btn_x, int32_t* btn_y, int32_t* btn_w, int32_t* btn_h)
+{
+    float scale = s_draw_scale;
+    if (scale < SEL_SCALE_MIN) scale = SEL_SCALE_MIN;
+    if (scale > SEL_SCALE_MAX) scale = SEL_SCALE_MAX;
+    int32_t dh = (int32_t)roundf((float)SCR_H * scale);
+    int32_t dy = (SCR_H - dh) / 2 + (int32_t)roundf(s_draw_y_off);
+    int32_t ty = dy - (int32_t)roundf(70.0f * scale);
+    if (ty < 8)
+        ty = 8;
+    *title_y = ty;
+    *btn_w = (int32_t)roundf(240.0f * scale);
+    *btn_h = (int32_t)roundf(65.0f * scale);
+    *btn_x = (SCR_W - *btn_w) / 2 + x_off;
+    *btn_y = dy + dh + (int32_t)roundf(35.0f * scale);
+    if (*btn_y + *btn_h > SCR_H - 10)
+        *btn_y = SCR_H - 10 - *btn_h;
+}
+
 static void update_selector_ui(void)
 {
     if (!s_selector_border || !s_selector_title || !s_selector_edit_btn || !s_selector_edit_label)
@@ -888,102 +953,45 @@ static void update_selector_ui(void)
 
     if (s_selector_side_left && s_selector_side_right)
     {
-        float nearest_left = -99.0f;
-        float nearest_right = 99.0f;
-        for (int i = 0; i < carousel_size(); i++)
-        {
-            float d = shortest_delta_((float)i, s_sel_visual_pos);
-            if (fabsf(d) < 0.05f)
-                continue;
-            if (d < 0.0f && d > nearest_left) {
-                nearest_left = d;
-                s_left_card_face = (face_index_t)i;
-            }
-            if (d > 0.0f && d < nearest_right) {
-                nearest_right = d;
-                s_right_card_face = (face_index_t)i;
-            }
-        }
-        s_left_card_d  = nearest_left;
-        s_right_card_d = nearest_right;
+        /* 2026-12-07: saf hesap (sec_poz_hesapla); bulunamayan yanın yüzü eskisi gibi değişmez */
+        sec_poz_t pz;
+        sec_poz_hesapla(s_sel_visual_pos, s_sel_visual_pos, &pz);
+        if (pz.sol >= 0) s_left_card_face  = (face_index_t)pz.sol;
+        if (pz.sag >= 0) s_right_card_face = (face_index_t)pz.sag;
+        s_left_card_d  = pz.sol_d;
+        s_right_card_d = pz.sag_d;
 
-        auto place_side = [&](lv_obj_t *obj, float d_cards)
-        {
-            if (!obj)
-                return;
-            if (fabsf(d_cards) > 1.5f)
-            {
-                lv_obj_add_flag(obj, LV_OBJ_FLAG_HIDDEN);
-                return;
-            }
-            // All cards same scale — no deformation
-            float s   = SEL_CARD_SCALE;
-            int32_t sw = (int32_t)roundf((float)SCR_W * s);
-            int32_t sh = (int32_t)roundf((float)SCR_H * s);
-            int32_t cy_card = SCR_H / 2 + (int32_t)roundf(s_draw_y_off);
-            int32_t sy = cy_card - sh / 2;
-
-            // Card center on the horizontal track — same formula as face_draw_cb side thumbnails
-            int32_t cx = SCR_W / 2 + (int32_t)roundf(d_cards * SEL_CARD_SPACING);
-            int32_t sx_full = cx - sw / 2;
-            int32_t ex_full = sx_full + sw;
-
-            // No clipping — screen boundary clips naturally
-            int32_t x1 = sx_full;
-            int32_t x2 = ex_full;
-
-            // Object is transparent — we only use it to track visibility/position for d values
-            // Actual rendering is in face_draw_cb via draw_selector_side_thumb
-            int32_t pw = x2 - x1;
-            if (pw < 4) {
-                lv_obj_add_flag(obj, LV_OBJ_FLAG_HIDDEN);
-                return;
-            }
-            lv_obj_set_pos(obj, x1, sy);
-            lv_obj_set_size(obj, pw, sh);
-            lv_obj_clear_flag(obj, LV_OBJ_FLAG_HIDDEN);
-            lv_obj_move_background(obj);
-        };
-
-        place_side(s_selector_side_left, nearest_left);
-        place_side(s_selector_side_right, nearest_right);
+        /* 2026-12-07 (seçici hızı): yan kart nesneleri yalnız yer tutucuydu (saydam, çerçevesiz; kartlar
+         * face_draw_cb'de çizilir, konumlarını okuyan yok). Her tick'te set_pos/set_size + HIDDEN kaldırma +
+         * lv_obj_move_background → lv_obj_move_to_index her çağrıda ebeveyni (tam ekran s_face) geçersiz
+         * kılıyordu (LVGL 9.2 lv_obj_tree.c: "lv_obj_invalidate(parent)"), seçici hareketsizken bile. Artık gizli
+         * kalırlar; yalnız kart yüzü / uzaklığı (s_left/right_card_*) hesaplanır. */
+        obj_set_hidden_(s_selector_side_left, true);
+        obj_set_hidden_(s_selector_side_right, true);
     }
 
     // Ana kart çerçeve ayarları
     int32_t border_pad = (int32_t)roundf(10.0f * scale);
     lv_obj_set_pos(s_selector_border, dx - border_pad, dy - border_pad);
     lv_obj_set_size(s_selector_border, dw + border_pad * 2, dh + border_pad * 2);
-    lv_obj_set_style_radius(s_selector_border, (int32_t)roundf(80.0f * scale), 0);
+    {   /* stil değişimi her çağrıda stil yenilemesi tetikler: yalnız değer değişince */
+        const int32_t br = (int32_t)roundf(80.0f * scale);
+        if (lv_obj_get_style_radius(s_selector_border, LV_PART_MAIN) != br) lv_obj_set_style_radius(s_selector_border, br, 0);
+    }
 
     // Başlık ve Buton Pozisyonları
-    lv_label_set_text(s_selector_title, selector_face_name((int)s_face_index));
+    /* lv_label_set_text aynı metinde de etiketi geçersiz kılar (lv_label.c): yalnız metin değişince */
+    label_set_text_if_changed_(s_selector_title, selector_face_name((int)s_face_index));
     bool delete_ui = s_sel_delete_mode || (s_sel_delete_reveal > 0.01f);
-    lv_label_set_text(s_selector_edit_label, delete_ui ? "Cancel" : "Edit");
+    label_set_text_if_changed_(s_selector_edit_label, delete_ui ? "Cancel" : "Edit");
 
     // Hide edit button only on FACE_NEW (unless delete mode)
-    if (!delete_ui && (int)s_face_index == face_new_idx()) {
-        lv_obj_add_flag(s_selector_edit_btn, LV_OBJ_FLAG_HIDDEN);
-    } else {
-        lv_obj_clear_flag(s_selector_edit_btn, LV_OBJ_FLAG_HIDDEN);
-    }
+    obj_set_hidden_(s_selector_edit_btn, !delete_ui && (int)s_face_index == face_new_idx());
     lv_obj_update_layout(s_selector_title);
-    int32_t title_y = dy - (int32_t)roundf(70.0f * scale);
-    if (title_y < 8)
-        title_y = 8;
+    /* 2026-12-07: başlık / düğme konumu saf hesapta (sec_ui_geo; kompozitör karesi de onu kullanır) */
+    int32_t title_y, btn_x, btn_y, btn_w, btn_h;
+    sec_ui_geo(x_off, &title_y, &btn_x, &btn_y, &btn_w, &btn_h);
     lv_obj_set_pos(s_selector_title, (SCR_W - lv_obj_get_width(s_selector_title)) / 2 + x_off, title_y);
-
-#ifdef BOARD_VARIANT_LCD128
-    /* 240 ekranda 240×65 pill oransal kocaman — küçültüldü. */
-    int32_t btn_w = (int32_t)roundf(150.0f * scale);
-    int32_t btn_h = (int32_t)roundf(46.0f * scale);
-#else
-    int32_t btn_w = (int32_t)roundf(240.0f * scale);
-    int32_t btn_h = (int32_t)roundf(65.0f * scale);
-#endif
-    int32_t btn_x = (SCR_W - btn_w) / 2 + x_off;
-    int32_t btn_y = dy + dh + (int32_t)roundf(35.0f * scale);
-    if (btn_y + btn_h > SCR_H - 10)
-        btn_y = SCR_H - 10 - btn_h;
 
     lv_obj_set_pos(s_selector_edit_btn, btn_x, btn_y);
     lv_obj_set_size(s_selector_edit_btn, btn_w, btn_h);
@@ -991,15 +999,22 @@ static void update_selector_ui(void)
     lv_obj_update_layout(s_selector_edit_label);
     lv_obj_set_pos(s_selector_edit_label, (btn_w - lv_obj_get_width(s_selector_edit_label)) / 2, (btn_h - lv_obj_get_height(s_selector_edit_label)) / 2);
 
-    lv_obj_move_foreground(s_selector_border);
-    lv_obj_move_foreground(s_selector_title);
-    lv_obj_move_foreground(s_selector_edit_btn);
+    /* Z sırası: çerçeve < başlık < düğme en üstte. lv_obj_move_foreground sıra zaten doğruyken bile ard arda
+     * üç çağrıda her biri yer değiştirip s_face'in tamamını geçersiz kılıyordu: yalnız sıra bozuksa düzelt. */
+    {
+        const int32_t n = (int32_t)lv_obj_get_child_count(s_face);
+        if (lv_obj_get_index(s_selector_edit_btn) != n - 1 || lv_obj_get_index(s_selector_title) != n - 2 ||
+            lv_obj_get_index(s_selector_border) != n - 3) {
+            lv_obj_move_foreground(s_selector_border);
+            lv_obj_move_foreground(s_selector_title);
+            lv_obj_move_foreground(s_selector_edit_btn);
+        }
+    }
 
     // Center border is drawn in face_draw_cb for perfect sync with card motion.
     // Keep object border hidden to avoid double/stacked outlines.
-    lv_obj_add_flag(s_selector_border, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_clear_flag(s_selector_title, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_clear_flag(s_selector_edit_btn, LV_OBJ_FLAG_HIDDEN);
+    obj_set_hidden_(s_selector_border, true);
+    obj_set_hidden_(s_selector_title, false);
 }
 
 static void enable_event_bubble_recursive(lv_obj_t* obj)
@@ -1185,20 +1200,48 @@ static inline int nearest_face_idx_(float pos)
     return wrap_face_idx_((int)lroundf(pos));
 }
 
+/* vpos: yan kartların hesaplandığı konum (update_selector_ui: s_sel_visual_pos, sarılmadan); merkez_vpos: ortadaki
+ * kart ve x_off için konum (selector_apply_pose: sarılmış). Seçicide ikisi de aynı sarılmış değerdir. */
+static void sec_poz_hesapla(float vpos, float merkez_vpos, sec_poz_t* p)
+{
+    merkez_vpos = wrap_face_pos_(merkez_vpos);
+    p->merkez = nearest_face_idx_(merkez_vpos);
+    p->x_off  = shortest_delta_((float)p->merkez, merkez_vpos) * SEL_CARD_SPACING;
+    float nearest_left = -99.0f, nearest_right = 99.0f;
+    p->sol = -1; p->sag = -1;
+    for (int i = 0; i < carousel_size(); i++)
+    {
+        float d = shortest_delta_((float)i, vpos);
+        if (fabsf(d) < 0.05f)
+            continue;
+        if (d < 0.0f && d > nearest_left) {
+            nearest_left = d;
+            p->sol = i;
+        }
+        if (d > 0.0f && d < nearest_right) {
+            nearest_right = d;
+            p->sag = i;
+        }
+    }
+    p->sol_d = nearest_left;
+    p->sag_d = nearest_right;
+}
+
 static void selector_apply_pose(void)
 {
     if (s_face_mode != MODE_SELECTOR) return;
 
     s_sel_visual_pos = wrap_face_pos_(s_sel_visual_pos);
-    int center_idx = nearest_face_idx_(s_sel_visual_pos);
+    sec_poz_t pz;
+    sec_poz_hesapla(s_sel_visual_pos, s_sel_visual_pos, &pz);   /* yanlar update_selector_ui'de aynı işlevle */
+    int center_idx = pz.merkez;
     if ((int)s_face_index != center_idx) {
         set_face_index((face_index_t)center_idx);
     }
 
-    float center_delta = shortest_delta_((float)center_idx, s_sel_visual_pos);
     s_draw_scale = SEL_CARD_SCALE;   // all cards same scale — no deformation
     s_draw_y_off = -10.0f;           // fixed vertical offset (card centered slightly above mid)
-    s_draw_x_off = center_delta * SEL_CARD_SPACING;
+    s_draw_x_off = pz.x_off;
 
     /* Selector mode'da digital_layer / activity_layer LV_OBJ_FLAG_HIDDEN — bu
      * widget'ları her tick güncellemek (60 Hz) tamamen kayıp CPU'ydu (~150 µs/tick
@@ -1208,139 +1251,6 @@ static void selector_apply_pose(void)
      * selector exit'te update_digital_labels/update_activity_labels normal mode için
      * tek seferlik çağrılıyor (exit_selector). */
     update_selector_ui();
-}
-
-static void init_logo_metrics(void)
-{
-    if (s_logo_metrics_ready) return;
-    const lv_image_dsc_t* img = &corezzle_logo_a8_140;
-    int w = (int)img->header.w;
-    int h = (int)img->header.h;
-    if (w <= 0 || h <= 0 || img->data == NULL) {
-        s_logo_center_x = 0;
-        s_logo_min_y = 0;
-        s_logo_metrics_ready = true;
-        return;
-    }
-
-    int min_x = w;
-    int max_x = -1;
-    int min_y = h;
-    int max_y = -1;
-    const uint8_t* data = (const uint8_t*)img->data;
-    for (int y = 0; y < h; y++) {
-        int row = y * w;
-        for (int x = 0; x < w; x++) {
-            if (data[row + x] != 0) {
-                if (x < min_x) min_x = x;
-                if (x > max_x) max_x = x;
-                if (y < min_y) min_y = y;
-                if (y > max_y) max_y = y;
-            }
-        }
-    }
-
-    if (max_x < 0 || max_y < 0) {
-        s_logo_center_x = w / 2;
-        s_logo_min_y = 0;
-    } else {
-        s_logo_center_x = (min_x + max_x) / 2;
-        s_logo_min_y = min_y;
-    }
-    s_logo_metrics_ready = true;
-}
-
-/**
- * Manually blit the A8 corezzle logo into an RGB565 buffer.
- *
- * Rationale: LVGL 9's A8 image decoder allocates a full-size RAM copy
- * (24.5 KB for 140×175) which fails when regular heap is fragmented —
- *   "lv_draw_buf_create_ex: No memory ... decode_alpha_only: Out of memory"
- * Since the logo always sits on a black background with white recolor,
- * A8 alpha maps directly to a grayscale RGB565 pixel. We bypass the
- * decoder entirely and write straight into the PSRAM base buffer.
- *
- * @param dst_raw     base-of-buffer byte pointer (RGB565)
- * @param dst_stride  bytes per row (from lv_draw_buf_width_to_stride)
- * @param dst_w/dst_h buffer dimensions in pixels
- * @param dst_x/dst_y top-left destination position (may be negative)
- */
-static void blit_corezzle_logo_rgb565(void*   dst_raw,
-                                      uint32_t dst_stride,
-                                      int32_t  dst_w,
-                                      int32_t  dst_h,
-                                      int32_t  dst_x,
-                                      int32_t  dst_y)
-{
-    if (!dst_raw) return;
-    const lv_image_dsc_t* img = &corezzle_logo_a8_140;
-    if (!img->data) return;
-
-    const int32_t  logo_w     = (int32_t)img->header.w;
-    const int32_t  logo_h     = (int32_t)img->header.h;
-    const uint32_t src_stride = img->header.stride ? img->header.stride
-                                                   : (uint32_t)logo_w;
-    const uint8_t* src        = (const uint8_t*)img->data;
-
-#ifdef BOARD_VARIANT_LCD128
-    /* 240×240 ekranda 140px'lik asset merkeze/tick'lere taşıyor —
-     * LOGO_SCALE_256/256 oranında nearest-neighbor küçültme (cihaz testi
-     * 2026-07-13: %50 fazla küçük bulundu → %62'ye çıkarıldı). Sadece bu
-     * varyantta; AMOLED aşağıdaki orijinal 1:1 döngüyü kullanır. */
-    const int32_t SC = LOGO_SCALE_256;
-    const int32_t dw = (logo_w * SC) >> 8;
-    const int32_t dh = (logo_h * SC) >> 8;
-    for (int32_t y2 = 0; y2 < dh; y2++) {
-        int32_t dy = dst_y + y2;
-        if (dy < 0)       continue;
-        if (dy >= dst_h)  break;
-
-        int32_t src_y = (y2 << 8) / SC;
-        if (src_y >= logo_h) break;
-        const uint8_t* src_row = src + (uint32_t)src_y * src_stride;
-        uint16_t*      dst_row = (uint16_t*)((uint8_t*)dst_raw + (uint32_t)dy * dst_stride);
-
-        for (int32_t x2 = 0; x2 < dw; x2++) {
-            int32_t src_x = (x2 << 8) / SC;
-            if (src_x >= logo_w) break;
-            uint8_t a = src_row[src_x];
-            if (a == 0) continue;
-
-            int32_t dx = dst_x + x2;
-            if (dx < 0)      continue;
-            if (dx >= dst_w) break;
-
-            uint16_t r5 = (uint16_t)(a >> 3);
-            uint16_t g6 = (uint16_t)(a >> 2);
-            uint16_t b5 = (uint16_t)(a >> 3);
-            dst_row[dx] = (uint16_t)((r5 << 11) | (g6 << 5) | b5);
-        }
-    }
-#else
-    for (int32_t y = 0; y < logo_h; y++) {
-        int32_t dy = dst_y + y;
-        if (dy < 0)       continue;
-        if (dy >= dst_h)  break;
-
-        const uint8_t* src_row = src + (uint32_t)y * src_stride;
-        uint16_t*      dst_row = (uint16_t*)((uint8_t*)dst_raw + (uint32_t)dy * dst_stride);
-
-        for (int32_t x = 0; x < logo_w; x++) {
-            uint8_t a = src_row[x];
-            if (a == 0) continue;                 /* transparent — keep base pixel */
-
-            int32_t dx = dst_x + x;
-            if (dx < 0)      continue;
-            if (dx >= dst_w) break;
-
-            /* White recolor on black BG → grayscale scaled by alpha */
-            uint16_t r5 = (uint16_t)(a >> 3);     /* 5-bit */
-            uint16_t g6 = (uint16_t)(a >> 2);     /* 6-bit */
-            uint16_t b5 = (uint16_t)(a >> 3);     /* 5-bit */
-            dst_row[dx] = (uint16_t)((r5 << 11) | (g6 << 5) | b5);
-        }
-    }
-#endif /* BOARD_VARIANT_LCD128 */
 }
 
 // ─── Perimeter total length ───────────────────────────────────────────────────
@@ -1690,6 +1600,31 @@ static void update_digital_labels(const struct tm *ti)
         lv_obj_add_flag(s_digital_min_ones_top, LV_OBJ_FLAG_HIDDEN);
 }
 
+/* 2026-12-06: Activity kadranı gerçek veri (önceden 170 / 00 / 06 ve halkalar sabitti).
+ * Kırmızı = hareket kalorisi (adımdan tahmin, 0,04 kcal/adım; hedef 320 = 8000 adım), yeşil = egzersiz dakikası
+ * (hedef 30), mavi = hareketli saat (hedef 12). Font yalnız rakam, halkanın yanına 3 hane sığar. */
+#define ACT_KCAL_PER_STEP 0.04f
+#define ACT_MOVE_GOAL     320
+#define ACT_EX_GOAL       30
+#define ACT_STAND_GOAL    12
+static struct { uint32_t kcal, ex_min, stand_h; int64_t at_us; bool ok; } s_act;
+static void act_refresh(void)
+{
+    const int64_t now = esp_timer_get_time();
+    if (s_act.ok && now - s_act.at_us < 10 * 1000000LL) return;
+    uint32_t steps = 0, amin = 0;
+    activity_service_today(&steps, &amin);
+    const uint32_t kcal = (uint32_t)lroundf(steps * ACT_KCAL_PER_STEP), mh = (uint32_t)sleep_summary_move_hours_today();
+    const bool changed = !s_act.ok || kcal != s_act.kcal || amin != s_act.ex_min || mh != s_act.stand_h;
+    s_act.kcal = kcal; s_act.ex_min = amin; s_act.stand_h = mh; s_act.at_us = now; s_act.ok = true;
+    if (changed && s_activity_layer) lv_obj_invalidate(s_activity_layer);
+}
+static int32_t act_sweep(uint32_t v, uint32_t goal)
+{
+    const float f = goal ? fminf((float)v / (float)goal, 1.0f) : 0;
+    return (int32_t)lroundf(f * 360.0f);
+}
+
 static void update_activity_labels(const struct tm *ti)
 {
     if (!s_activity_layer || !s_activity_time)
@@ -1700,15 +1635,8 @@ static void update_activity_labels(const struct tm *ti)
     int32_t x_off = (s_face_mode == MODE_SELECTOR) ? (int32_t)roundf(s_frame_x_off) : 0;
     int32_t dx = (SCR_W - dw) / 2 + x_off, dy = (SCR_H - dh) / 2 + (int32_t)s_draw_y_off;
 
-#ifdef BOARD_VARIANT_LCD128
-    /* 240 ekranda 70px Nunito "10:09:30"u ekrandan taşırıyor →
-     * rakam+iki nokta only 30px Nunito üretildi (lv_font_conv). */
-    const lv_font_t *f_time = (s_face_mode == MODE_SELECTOR) ? &lv_font_montserrat_16 : &lv_font_nunito_extrabold_30;
-    const lv_font_t *f_stats = (s_face_mode == MODE_SELECTOR) ? &lv_font_montserrat_16 : &lv_font_nunito_extrabold_30;
-#else
     const lv_font_t *f_time = (s_face_mode == MODE_SELECTOR) ? &lv_font_montserrat_24 : &lv_font_nunito_extrabold_70;
     const lv_font_t *f_stats = (s_face_mode == MODE_SELECTOR) ? &lv_font_montserrat_24 : &lv_font_nunito_extrabold_70;
-#endif
 
     /* v1.4.55 audit #1b: font'lar sadece mode değişimde set edilir.
      * Renkler build_activity_layer'da bir kez set edildi → buradan kaldırıldı.
@@ -1723,11 +1651,39 @@ static void update_activity_labels(const struct tm *ti)
         s_last_activity_font_mode = s_face_mode;
     }
 
-#ifdef BOARD_VARIANT_LCD128
-    int32_t right_margin_x = dx + dw - (int32_t)(30 * scale);
-#else
     int32_t right_margin_x = dx + dw - (int32_t)(35 * scale);
-#endif
+
+    /* 2026-12-07 (akıcılık): bu fonksiyon anim_timer_cb'den her 30 ms çağrılıyor. Eskiden her çağrıda 5 etiket
+     * lv_label_set_text (LVGL 9.2'de metin aynı olsa da nesneyi geçersiz kılar), hava ikonu lv_obj_clean +
+     * yeniden kurulum, tarih etiketine font / renk yazımı ve move_foreground yapılıyordu → kadran sürekli
+     * (~33 Hz) yeniden çiziliyor, birleşen kirli alan halkaları da kapsıyordu (ölçüm: Activity 67-110 ms/kare).
+     * Artık: düzen anahtarı (kip, ölçek, kaydırma, kadran, hava, halka değerleri, gün) aynıysa yalnız saniye
+     * değişince saat etiketi güncellenir (yalnız onun alanı çizilir); hiçbir şey değişmediyse hiç iş yok.
+     * LVGL 9.2 "Optimization" belgesi: yalnız değişen alanı geçersiz kıl. Görünüm aynı. */
+    act_refresh();
+    weather_data_t _wd_key = {};
+    const int wx_key = weather_service_get(&_wd_key) ? (int)_wd_key.condition : (int)WEATHER_UNKNOWN;
+    static struct {
+        const lv_obj_t* obj; int mode, face, wx, sec, min, hour, mday;
+        int32_t dx, dy, dw; uint32_t kcal, ex, st; bool valid;
+    } k;
+    const bool layout_same = k.valid && k.obj == s_activity_time && k.mode == (int)s_face_mode &&
+                             k.face == (int)s_face_index && k.wx == wx_key && k.dx == dx && k.dy == dy && k.dw == dw &&
+                             k.kcal == s_act.kcal && k.ex == s_act.ex_min && k.st == s_act.stand_h &&
+                             k.mday == ti->tm_mday;
+    if (layout_same) {
+        if (k.sec == ti->tm_sec && k.min == ti->tm_min && k.hour == ti->tm_hour) return;
+        char ts1[20];
+        snprintf(ts1, sizeof(ts1), "%02d:%02d:%02d", ti->tm_hour, ti->tm_min, ti->tm_sec);
+        lv_label_set_text(s_activity_time, ts1);
+        lv_obj_update_layout(s_activity_time);
+        lv_obj_set_pos(s_activity_time, right_margin_x - lv_obj_get_width(s_activity_time), dy + (int32_t)(dh * 0.22f));
+        k.sec = ti->tm_sec; k.min = ti->tm_min; k.hour = ti->tm_hour;
+        return;
+    }
+    k.obj = s_activity_time; k.mode = (int)s_face_mode; k.face = (int)s_face_index; k.wx = wx_key;
+    k.dx = dx; k.dy = dy; k.dw = dw; k.kcal = s_act.kcal; k.ex = s_act.ex_min; k.st = s_act.stand_h;
+    k.mday = ti->tm_mday; k.sec = ti->tm_sec; k.min = ti->tm_min; k.hour = ti->tm_hour; k.valid = true;
 
     // Saat
     char ts[20];
@@ -1738,20 +1694,21 @@ static void update_activity_labels(const struct tm *ti)
 
     // Aktivite
     int32_t sy_start = dy + (int32_t)(dh * 0.36f);
-#ifdef BOARD_VARIANT_LCD128
-    int32_t gap = (int32_t)(36 * scale);   /* 30px font satır aralığı */
-#else
     int32_t gap = (int32_t)(62 * scale);
-#endif
-    lv_label_set_text(s_activity_goal, "170");
+    act_refresh();
+    char vb[8];
+    snprintf(vb, sizeof vb, "%lu", (unsigned long)(s_act.kcal > 999 ? 999 : s_act.kcal));
+    lv_label_set_text(s_activity_goal, vb);
     lv_obj_update_layout(s_activity_goal);
     lv_obj_set_pos(s_activity_goal, right_margin_x - lv_obj_get_width(s_activity_goal), sy_start);
 
-    lv_label_set_text(s_activity_cal, "00");
+    snprintf(vb, sizeof vb, "%02lu", (unsigned long)(s_act.ex_min > 999 ? 999 : s_act.ex_min));
+    lv_label_set_text(s_activity_cal, vb);
     lv_obj_update_layout(s_activity_cal);
     lv_obj_set_pos(s_activity_cal, right_margin_x - lv_obj_get_width(s_activity_cal), sy_start + gap);
 
-    lv_label_set_text(s_activity_hr, "06");
+    snprintf(vb, sizeof vb, "%02lu", (unsigned long)s_act.stand_h);
+    lv_label_set_text(s_activity_hr, vb);
     lv_obj_update_layout(s_activity_hr);
     lv_obj_set_pos(s_activity_hr, right_margin_x - lv_obj_get_width(s_activity_hr), sy_start + gap * 2);
 
@@ -1764,20 +1721,12 @@ static void update_activity_labels(const struct tm *ti)
             lv_obj_remove_flag(s_activity_icon_run_bg, LV_OBJ_FLAG_HIDDEN);
 
             // Daireleri daha büyük ve net hale getirdik
-#ifdef BOARD_VARIANT_LCD128
-            int32_t bg_size = (int32_t)(42 * scale);
-#else
             int32_t bg_size = (int32_t)(60 * scale);
-#endif
             lv_obj_set_size(s_activity_icon_cloud_bg, bg_size, bg_size);
             lv_obj_set_size(s_activity_icon_run_bg, bg_size, bg_size);
 
             // Running man ikonu hala bitmap → image scale ile
-#ifdef BOARD_VARIANT_LCD128
-            int32_t icon_scale = (s_face_mode == MODE_SELECTOR) ? 45 : 90;
-#else
             int32_t icon_scale = (s_face_mode == MODE_SELECTOR) ? 60 : 130;
-#endif
             lv_image_set_scale(s_activity_icon_run, icon_scale);
             lv_obj_center(s_activity_icon_run);
 
@@ -1795,14 +1744,8 @@ static void update_activity_labels(const struct tm *ti)
                                                                : WEATHER_UNKNOWN;
             weather_icon_render(s_activity_icon_cloud, _c);
 
-#ifdef BOARD_VARIANT_LCD128
-            /* Yuvarlak ekranda köşeler kesik → daireleri içeri/aşağı al. */
-            lv_obj_set_pos(s_activity_icon_cloud_bg, dx + (int32_t)(34 * scale), dy + (int32_t)(42 * scale));
-            lv_obj_set_pos(s_activity_icon_run_bg, dx + dw - (int32_t)(34 * scale) - bg_size, dy + (int32_t)(42 * scale));
-#else
             lv_obj_set_pos(s_activity_icon_cloud_bg, dx + (int32_t)(20 * scale), dy + (int32_t)(35 * scale));
             lv_obj_set_pos(s_activity_icon_run_bg, dx + dw - (int32_t)(20 * scale) - bg_size, dy + (int32_t)(35 * scale));
-#endif
 
             lv_obj_move_foreground(s_activity_icon_cloud_bg);
             lv_obj_move_foreground(s_activity_icon_run_bg);
@@ -1821,11 +1764,7 @@ static void update_activity_labels(const struct tm *ti)
     snprintf(ds, sizeof(ds), "%s, %s %d", days[ti->tm_wday], months[ti->tm_mon], ti->tm_mday);
 
     lv_label_set_text(s_activity_date, ds);
-#ifdef BOARD_VARIANT_LCD128
-    lv_obj_set_style_text_font(s_activity_date, &lv_font_montserrat_14, 0);
-#else
     lv_obj_set_style_text_font(s_activity_date, &lv_font_montserrat_24, 0);
-#endif
     lv_obj_set_style_text_color(s_activity_date, lv_color_white(), 0);
     lv_obj_update_layout(s_activity_date);
     lv_obj_set_pos(s_activity_date, dx + (dw - lv_obj_get_width(s_activity_date)) / 2, dy + (int32_t)(dh * 0.88f));
@@ -1840,284 +1779,20 @@ static void update_activity_labels(const struct tm *ti)
  * korunur, reboot'ta default OFF (safe state).
  * ═══════════════════════════════════════════════════════════════════════════ */
 
-static const char* IO_TOGGLE_NAMES[2] = { "Cikis 1", "Cikis 2" };
-
-static void io_toggle_apply_visual(int idx)
-{
-    if (idx < 0 || idx > 1) return;
-    bool on = s_io_state[idx];
-    if (s_io_toggle_outer[idx]) {
-        lv_obj_set_style_bg_color(s_io_toggle_outer[idx],
-            on ? lv_color_make(0x30, 0xD1, 0x58)     /* iOS green */
-               : lv_color_make(0x39, 0x39, 0x3B),    /* iOS off gray */
-            0);
-        lv_obj_invalidate(s_io_toggle_outer[idx]);
-    }
-    if (s_io_toggle_knob[idx]) {
-        /* Knob slot: 64 px outer - 30 px knob = 34 / 2 = 2 px her kenardan;
-         * OFF x=2, ON x=32 */
-        lv_obj_set_x(s_io_toggle_knob[idx], on ? 32 : 2);
-    }
-}
-
-static void io_toggle_clicked_cb(lv_event_t* e)
-{
-    int idx = (int)(uintptr_t)lv_event_get_user_data(e);
-    if (idx < 0 || idx > 1) return;
-    s_io_state[idx] = !s_io_state[idx];
-    io_toggle_apply_visual(idx);
-    ESP_LOGI(TAG, "IO toggle %d (%s) → %s (mock, HW yok)",
-             idx, IO_TOGGLE_NAMES[idx], s_io_state[idx] ? "ON" : "OFF");
-    /* TODO v1.2.2+: HW bağlandığında gerçek GPIO yazımı buraya:
-     *   gpio_set_level(PIN_IO_TOGGLE_15, s_io_state[0]);
-     *   gpio_set_level(PIN_IO_TOGGLE_14, s_io_state[1]);
-     * UYARI: GPIO 14/15 ŞU AN I²C BUS — başka pinler atanmadan yazılım
-     * yapılırsa touch/IMU/RTC/AXP ölür. */
-}
-
 static void update_io_control_labels(const struct tm *ti)
 {
-    if (!s_io_time_label || !s_io_date_label || !ti) return;
-    char tbuf[8];
-    snprintf(tbuf, sizeof(tbuf), "%02d:%02d", ti->tm_hour, ti->tm_min);
-    lv_label_set_text(s_io_time_label, tbuf);
-
-    /* v1.2.3 (2026-05-19): UI dili İngilizce'ye çevrildi — ay kısaltmaları
-     * Türkçe ("Oca","Sub",...) → İngilizce 3-harf ("Jan","Feb",...). */
-    static const char* const months_en[12] = {
-        "Jan","Feb","Mar","Apr","May","Jun",
-        "Jul","Aug","Sep","Oct","Nov","Dec"
-    };
-    char dbuf[16];
-    int m = ti->tm_mon;
-    if (m < 0 || m > 11) m = 0;
-    snprintf(dbuf, sizeof(dbuf), "%d %s", ti->tm_mday, months_en[m]);
-    lv_label_set_text(s_io_date_label, dbuf);
+    face_modular_update(ti);
 }
 
 static void build_io_control_layer(void)
 {
     if (s_io_layer) return;   /* already built */
     if (!s_face)    return;
-
-    /* Tam-ekran layer, siyah arka plan. Hidden default — sadece FACE_IO_CONTROL
-     * aktifken görünür. */
-    s_io_layer = lv_obj_create(s_face);
-    lv_obj_remove_style_all(s_io_layer);
-    lv_obj_set_size(s_io_layer, SCR_W, SCR_H);
-    lv_obj_set_pos(s_io_layer, 0, 0);
-    lv_obj_set_style_bg_color(s_io_layer, lv_color_black(), 0);
-    lv_obj_set_style_bg_opa(s_io_layer, LV_OPA_COVER, 0);
-    lv_obj_set_style_pad_all(s_io_layer, 0, 0);
-    lv_obj_set_style_border_width(s_io_layer, 0, 0);
-    lv_obj_clear_flag(s_io_layer, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_add_flag(s_io_layer, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_add_flag(s_io_layer, LV_OBJ_FLAG_GESTURE_BUBBLE);
-    /* v1.2.1: EVENT_BUBBLE — LONG_PRESSED event'i s_face'e yükselsin
-     * (face_event_cb yakalar → enter_selector). Bu flag olmadan io_layer
-     * event'i tüketiyor, long-press selector'a giriş çalışmıyor. */
-    lv_obj_add_flag(s_io_layer, LV_OBJ_FLAG_EVENT_BUBBLE);
-    lv_obj_add_flag(s_io_layer, LV_OBJ_FLAG_HIDDEN);
-
-    /* 1) Saat label — üstte ortalı */
-    s_io_time_label = lv_label_create(s_io_layer);
-    lv_obj_set_style_text_color(s_io_time_label, lv_color_white(), 0);
-    lv_obj_set_style_text_font(s_io_time_label, &lv_font_montserrat_24, 0);
-    lv_label_set_text(s_io_time_label, "00:00");
-    lv_obj_align(s_io_time_label, LV_ALIGN_TOP_MID, 0, 36);
-    lv_obj_clear_flag(s_io_time_label, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_add_flag(s_io_time_label, LV_OBJ_FLAG_EVENT_BUBBLE);
-
-    /* 2) Tarih label — saat altı */
-    s_io_date_label = lv_label_create(s_io_layer);
-    lv_obj_set_style_text_color(s_io_date_label, lv_color_make(0x8E, 0x8E, 0x93), 0);
-    lv_obj_set_style_text_font(s_io_date_label, &lv_font_montserrat_22, 0);
-    lv_label_set_text(s_io_date_label, "01 Oca");
-    lv_obj_align(s_io_date_label, LV_ALIGN_TOP_MID, 0, 68);
-    lv_obj_clear_flag(s_io_date_label, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_add_flag(s_io_date_label, LV_OBJ_FLAG_EVENT_BUBBLE);
-
-    /* 3) İki büyük toggle kartı (dikey, alt alta) */
-    const int32_t card_w = SCR_W - 60;
-    const int32_t card_h = 100;
-    const int32_t card_x = 30;
-    const int32_t card_y_start = 150;
-    const int32_t card_gap = 24;
-
-    for (int i = 0; i < 2; i++) {
-        /* Kart — tıklanabilir tüm yüzey */
-        s_io_toggle_card[i] = lv_obj_create(s_io_layer);
-        lv_obj_remove_style_all(s_io_toggle_card[i]);
-        lv_obj_set_size(s_io_toggle_card[i], card_w, card_h);
-        lv_obj_set_pos(s_io_toggle_card[i], card_x, card_y_start + i * (card_h + card_gap));
-        lv_obj_set_style_bg_color(s_io_toggle_card[i], lv_color_make(0x1C, 0x1C, 0x1E), 0);
-        lv_obj_set_style_bg_opa(s_io_toggle_card[i], LV_OPA_COVER, 0);
-        lv_obj_set_style_radius(s_io_toggle_card[i], 18, 0);
-        lv_obj_set_style_border_width(s_io_toggle_card[i], 1, 0);
-        lv_obj_set_style_border_color(s_io_toggle_card[i], lv_color_make(0x2C, 0x2C, 0x2E), 0);
-        lv_obj_set_style_pad_all(s_io_toggle_card[i], 0, 0);
-        lv_obj_add_flag(s_io_toggle_card[i], LV_OBJ_FLAG_CLICKABLE);
-        lv_obj_clear_flag(s_io_toggle_card[i], LV_OBJ_FLAG_SCROLLABLE);
-        /* v1.2.1: LONG_PRESSED ve GESTURE event'leri s_face'e bubble etsin
-         * (selector'a uzun-basışla giriş + swipe gesture nav için). CLICKED
-         * event'i de bubble eder ama s_face'in CLICKED handler'ı yok, sorun yok. */
-        lv_obj_add_flag(s_io_toggle_card[i], LV_OBJ_FLAG_EVENT_BUBBLE);
-        lv_obj_add_flag(s_io_toggle_card[i], LV_OBJ_FLAG_GESTURE_BUBBLE);
-        /* press feedback transform pinning */
-        lv_obj_set_style_transform_scale(s_io_toggle_card[i], 256, 0);
-        lv_obj_set_style_transform_scale(s_io_toggle_card[i], 256, LV_STATE_PRESSED);
-        lv_obj_add_event_cb(s_io_toggle_card[i], io_toggle_clicked_cb,
-                            LV_EVENT_CLICKED, (void*)(uintptr_t)i);
-
-        /* Title — sol tarafta */
-        s_io_toggle_title[i] = lv_label_create(s_io_toggle_card[i]);
-        lv_obj_set_style_text_color(s_io_toggle_title[i], lv_color_white(), 0);
-        lv_obj_set_style_text_font(s_io_toggle_title[i], &lv_font_montserrat_24, 0);
-        lv_label_set_text(s_io_toggle_title[i], IO_TOGGLE_NAMES[i]);
-        lv_obj_align(s_io_toggle_title[i], LV_ALIGN_LEFT_MID, 24, 0);
-        lv_obj_clear_flag(s_io_toggle_title[i], LV_OBJ_FLAG_CLICKABLE);
-        lv_obj_add_flag(s_io_toggle_title[i], LV_OBJ_FLAG_EVENT_BUBBLE);
-
-        /* Toggle outer — sağ tarafta, 64×34 rounded */
-        s_io_toggle_outer[i] = lv_obj_create(s_io_toggle_card[i]);
-        lv_obj_remove_style_all(s_io_toggle_outer[i]);
-        lv_obj_set_size(s_io_toggle_outer[i], 64, 34);
-        lv_obj_align(s_io_toggle_outer[i], LV_ALIGN_RIGHT_MID, -18, 0);
-        lv_obj_set_style_radius(s_io_toggle_outer[i], LV_RADIUS_CIRCLE, 0);
-        lv_obj_set_style_border_width(s_io_toggle_outer[i], 0, 0);
-        lv_obj_set_style_bg_opa(s_io_toggle_outer[i], LV_OPA_COVER, 0);
-        lv_obj_clear_flag(s_io_toggle_outer[i],
-                          (lv_obj_flag_t)(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE |
-                                          LV_OBJ_FLAG_CLICK_FOCUSABLE));
-        lv_obj_add_flag(s_io_toggle_outer[i], LV_OBJ_FLAG_EVENT_BUBBLE);
-        /* Transform pinning */
-        lv_obj_set_style_transform_scale(s_io_toggle_outer[i], 256, 0);
-        lv_obj_set_style_transform_scale(s_io_toggle_outer[i], 256, LV_STATE_PRESSED);
-
-        /* Knob — 30×30 beyaz daire */
-        s_io_toggle_knob[i] = lv_obj_create(s_io_toggle_outer[i]);
-        lv_obj_remove_style_all(s_io_toggle_knob[i]);
-        lv_obj_set_size(s_io_toggle_knob[i], 30, 30);
-        lv_obj_set_y(s_io_toggle_knob[i], 2);
-        lv_obj_set_style_bg_color(s_io_toggle_knob[i], lv_color_white(), 0);
-        lv_obj_set_style_bg_opa(s_io_toggle_knob[i], LV_OPA_COVER, 0);
-        lv_obj_set_style_radius(s_io_toggle_knob[i], LV_RADIUS_CIRCLE, 0);
-        lv_obj_set_style_border_width(s_io_toggle_knob[i], 0, 0);
-        lv_obj_clear_flag(s_io_toggle_knob[i],
-                          (lv_obj_flag_t)(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE |
-                                          LV_OBJ_FLAG_CLICK_FOCUSABLE));
-        lv_obj_add_flag(s_io_toggle_knob[i], LV_OBJ_FLAG_EVENT_BUBBLE);
-        lv_obj_set_style_transform_scale(s_io_toggle_knob[i], 256, 0);
-        lv_obj_set_style_transform_scale(s_io_toggle_knob[i], 256, LV_STATE_PRESSED);
-
-        /* RTC_DATA_ATTR state'inden başlangıç görseli */
-        io_toggle_apply_visual(i);
-    }
-
-    /* İlk açılış için watch/tarih label'larını doldur */
-    time_t now; time(&now);
-    struct tm ti; localtime_r(&now, &ti);
-    update_io_control_labels(&ti);
+    s_io_layer = face_modular_build(s_face);
 }
 
 /* Selector thumbnail — mini toggle gösterimi.
  * SNAP_W×SNAP_H canvas üzerine küçük 2 toggle çizimi. */
-static void draw_io_control_thumb(lv_layer_t* layer,
-                                  int32_t ox, int32_t oy,
-                                  int32_t ow, int32_t oh,
-                                  float scl)
-{
-    /* Siyah bg */
-    {
-        lv_draw_rect_dsc_t bg;
-        lv_draw_rect_dsc_init(&bg);
-        bg.bg_color = lv_color_black();
-        bg.bg_opa   = LV_OPA_COVER;
-        lv_area_t a = { ox, oy, ox + ow - 1, oy + oh - 1 };
-        lv_draw_rect(layer, &bg, &a);
-    }
-
-    /* Üstte küçük saat dummy (placeholder dash) */
-    {
-        lv_draw_rect_dsc_t dot;
-        lv_draw_rect_dsc_init(&dot);
-        dot.bg_color = lv_color_make(0x70, 0x70, 0x70);
-        dot.bg_opa   = LV_OPA_COVER;
-        dot.radius   = (int32_t)(2 * scl);
-        int32_t dw = (int32_t)(50 * scl);
-        int32_t dh = (int32_t)(4  * scl);
-        int32_t dx = ox + (ow - dw) / 2;
-        int32_t dy = oy + (int32_t)(20 * scl);
-        lv_area_t a = { dx, dy, dx + dw - 1, dy + dh - 1 };
-        lv_draw_rect(layer, &dot, &a);
-    }
-
-    /* İki mini toggle */
-#ifdef BOARD_VARIANT_LCD128
-    /* 240 tabanlı kare kartta 502-tasarımı dikeyde taşıyordu (cihaz testi
-     * 2026-07-13: ikinci toggle kart dışında). Kompakt dikey yerleşim. */
-    int32_t card_w = (int32_t)((SCR_W - 56) * scl);
-    int32_t card_h = (int32_t)(56 * scl);
-    int32_t card_x = ox + (ow - card_w) / 2;
-    int32_t card_y_start = oy + (int32_t)(52 * scl);
-    int32_t card_gap = (int32_t)(12 * scl);
-#else
-    int32_t card_w = (int32_t)((SCR_W - 60) * scl);
-    int32_t card_h = (int32_t)(100 * scl);
-    int32_t card_x = ox + (ow - card_w) / 2;
-    int32_t card_y_start = oy + (int32_t)(80 * scl);
-    int32_t card_gap = (int32_t)(20 * scl);
-#endif
-
-    for (int i = 0; i < 2; i++) {
-        int32_t cy = card_y_start + i * (card_h + card_gap);
-        /* Kart bg */
-        lv_draw_rect_dsc_t card;
-        lv_draw_rect_dsc_init(&card);
-        card.bg_color = lv_color_make(0x1C, 0x1C, 0x1E);
-        card.bg_opa   = LV_OPA_COVER;
-        card.radius   = (int32_t)(14 * scl);
-        lv_area_t a = { card_x, cy, card_x + card_w - 1, cy + card_h - 1 };
-        lv_draw_rect(layer, &card, &a);
-
-        /* Mini toggle daire (sağda) — state'e göre renk */
-        lv_draw_rect_dsc_t tg;
-        lv_draw_rect_dsc_init(&tg);
-        tg.bg_color = s_io_state[i] ? lv_color_make(0x30, 0xD1, 0x58)
-                                     : lv_color_make(0x39, 0x39, 0x3B);
-        tg.bg_opa   = LV_OPA_COVER;
-        tg.radius   = LV_RADIUS_CIRCLE;
-#ifdef BOARD_VARIANT_LCD128
-        int32_t tw = (int32_t)(34 * scl);
-        int32_t th = (int32_t)(18 * scl);
-#else
-        int32_t tw = (int32_t)(50 * scl);
-        int32_t th = (int32_t)(26 * scl);
-#endif
-        int32_t tx = card_x + card_w - tw - (int32_t)(12 * scl);
-        int32_t ty = cy + (card_h - th) / 2;
-        lv_area_t ta = { tx, ty, tx + tw - 1, ty + th - 1 };
-        lv_draw_rect(layer, &tg, &ta);
-
-        /* Knob beyaz daire */
-        lv_draw_rect_dsc_t kn;
-        lv_draw_rect_dsc_init(&kn);
-        kn.bg_color = lv_color_white();
-        kn.bg_opa   = LV_OPA_COVER;
-        kn.radius   = LV_RADIUS_CIRCLE;
-#ifdef BOARD_VARIANT_LCD128
-        int32_t kr = (int32_t)(14 * scl) / 2;
-#else
-        int32_t kr = (int32_t)(22 * scl) / 2;
-#endif
-        int32_t kcx = s_io_state[i]
-                      ? (tx + tw - (int32_t)(14 * scl))
-                      : (tx + (int32_t)(14 * scl));
-        int32_t kcy = ty + th / 2;
-        lv_area_t ka = { kcx - kr, kcy - kr, kcx + kr, kcy + kr };
-        lv_draw_rect(layer, &kn, &ka);
-    }
-}
 
 static void set_face_index(face_index_t idx)
     {
@@ -2157,12 +1832,9 @@ static void set_face_index(face_index_t idx)
         }
         /* v1.2.1: io_control layer show/hide */
         if (s_io_layer) {
-            if (s_face_index == FACE_IO_CONTROL) {
+            if (face_is_mod(s_face_index)) {
                 lv_obj_clear_flag(s_io_layer, LV_OBJ_FLAG_HIDDEN);
-                /* İlk activate'da label güncelle */
-                time_t now; time(&now);
-                struct tm ti; localtime_r(&now, &ti);
-                update_io_control_labels(&ti);
+                face_modular_set_variant((int)s_face_index - FACE_IO_CONTROL);
             } else {
                 lv_obj_add_flag(s_io_layer, LV_OBJ_FLAG_HIDDEN);
             }
@@ -2193,9 +1865,58 @@ static void request_face_index(face_index_t idx)
     if (s_face) { freeze_frame(); lv_obj_invalidate(s_face); }
 }
 
+static lv_timer_t* s_snap_tmr = NULL;
+/* Seçici açıkken eksik kadran görüntülerini birer birer çiz (parmak ekrandayken / kayma sürerken değil: 30-50 ms
+ * çizim kareyi takar). Önce açık kadrana yakın olanlar. Hepsi bitince durur. */
+/* 2026-12-08 gece: kalıcı tutulan seçici görüntüleri yalnız açılışta görünen üç kart: mevcut kadran ve iki komşusu
+ * (3 x ~190 KB). 8 kadranın hepsi + kompozitör tamponları (kaydırma alanı 1,26 MB, önbellek, buğu, cam) boş PSRAM'i
+ * ~2,1 MB'a indiriyor, menü önbelleği kurulamıyordu. Kalanlar seçici açıkken arka planda üretilir. */
+#define SNAP_KALICI_UZAK 99   /* gece 2 (kullanıcı: "kadranlar çok geç geliyor"): yine hepsi kalıcı; yer menüden açılır
+                               * (menü uygulaması arka plana geçince PSRAM darsa kendi önbelleğini bırakır) */
+static int snap_uzaklik(int fi)
+{
+    const int n = FACE_BUILTIN_COUNT + s_custom_face_count;
+    if (n <= 0) return 0;
+    int d = ((fi - (int)s_face_index) % n + n) % n;
+    return d > n - d ? n - d : d;
+}
+static void snap_uzaklari_birak(void)
+{
+    for (int i = 0; i < (int)FACE_SNAP_CAP; i++) {
+        if (!s_snap_raw_ptr[i] || snap_uzaklik(i) <= SNAP_KALICI_UZAK) continue;
+        heap_caps_free(s_snap_raw_ptr[i]);
+        s_snap_raw_ptr[i] = NULL;
+        s_snap_valid[i] = false;
+        s_snap_eski[i] = false;
+    }
+}
+
+static void sec_snap_tik(lv_timer_t* tm)
+{
+    if (s_face_mode != MODE_SELECTOR) { lv_timer_pause(tm); return; }
+    if (s_sel_down || s_sel_snap_active || s_sel_release_pending) return;
+    const int n = FACE_BUILTIN_COUNT + s_custom_face_count;
+    const int c = (int)lroundf(wrap_face_pos_(s_sel_visual_pos));
+    for (int d = 0; d <= n / 2 + 1; d++) {
+        for (int sgn = -1; sgn <= 1; sgn += 2) {
+            const int fi = ((c + sgn * d) % n + n) % n;
+            if (fi < (int)FACE_SNAP_CAP && (!s_snap_valid[fi] || s_snap_eski[fi])) {
+                /* yeni yer gerekiyorsa ≥ 400 KB boş kalsın (seçici kapanınca ±1 dışı bırakılır); yer yoksa bu kadran
+                 * seçicide LVGL ile çizilir */
+                if (!s_snap_raw_ptr[fi] && d > 1 && heap_caps_get_free_size(MALLOC_CAP_SPIRAM) < 400u * 1024u + 200u * 1024u) continue;
+                build_face_snapshot((face_index_t)fi); return;
+            }
+        }
+    }
+    lv_timer_pause(tm);
+}
+
 static void enter_selector(void)
 {
+    ESP_LOGI(TAG, "kadran secici acildi");
     if (s_face_mode == MODE_SELECTOR) return;
+    /* 2026-12-08 gece: seçicinin kartları + kalan kadran görüntüleri için yer: menü arka plandaysa önbelleğini bırakır */
+    if (heap_caps_get_free_size(MALLOC_CAP_SPIRAM) < 2200u * 1024u) launcher_menu_onbellek_birak();
     refresh_custom_faces_from_gallery();
     s_face_mode = MODE_SELECTOR;
     s_sel_down = false;
@@ -2244,18 +1965,42 @@ static void enter_selector(void)
     if (s_activity_layer) lv_obj_add_flag(s_activity_layer, LV_OBJ_FLAG_HIDDEN);
     if (s_io_layer)       lv_obj_add_flag(s_io_layer,       LV_OBJ_FLAG_HIDDEN);   /* v1.2.1 */
 
-    // Build snapshots for all real faces (built-in + custom). FACE_NEW is drawn live.
-    for (int fi = 0; fi < FACE_BUILTIN_COUNT + s_custom_face_count; fi++) {
-        build_face_snapshot((face_index_t)fi);
+    /* 2026-12-08 kullanıcı: "kadran değişimi yavaş" — açılışta 8 kadranın hepsi çiziliyordu (~30-50 ms her biri):
+     * uzun basıştan sonra arayüz ~0,5 sn donuyordu. Önce ortadaki ve iki komşusu; kalanlar seçici açıkken,
+     * parmak ekranda değilken dilim dilim (sec_snap_tik, kare başına bir kadran). FACE_NEW canlı çizilir. */
+    {
+        const int n = FACE_BUILTIN_COUNT + s_custom_face_count;
+        const int c = (int)s_face_index;
+        for (int fi = 0; fi < n && fi < (int)FACE_SNAP_CAP; fi++) if (s_snap_valid[fi]) s_snap_eski[fi] = true;
+        for (int k = -1; k <= 1; k++) {
+            int fi = ((c + k) % n + n) % n;
+            /* ortadaki her zaman güncel; komşular yalnız hiç yoksa (varsa eskisi görünür, arka planda tazelenir) */
+            if (fi < (int)FACE_SNAP_CAP && (k == 0 || !s_snap_valid[fi])) build_face_snapshot((face_index_t)fi);
+        }
+        if (!s_snap_tmr) s_snap_tmr = lv_timer_create(sec_snap_tik, 30, NULL);
+        else lv_timer_resume(s_snap_tmr);
     }
 
     selector_apply_pose();
+#if SK
+    sk_hazirla();   /* 2026-12-07: kayma kompozitörünün kenarlık / başlık / New görüntüleri (PSRAM) */
+#endif
     if (s_face) { freeze_frame(); lv_obj_invalidate(s_face); }
 }
 
 static void exit_selector(void)
 {
     if (s_face_mode != MODE_SELECTOR) return;
+#if SK
+    sk_serbest();   /* 2026-12-07: kompozitör sahnesi biter (uçuştaki kare dahil), görüntüler bırakılır */
+#endif
+    /* 2026-12-08: kadran görüntüleri (8 x ~190 KB = ~1,5 MB PSRAM) seçici kapanınca bırakılır; eskiden kadran uygulaması
+     * kapanana dek (neredeyse hiç) kalıyordu → menü / seçici kompozitörü belleksiz kalıp LVGL yoluna düşüyordu
+     * ("kadran takılıyor"). Sonraki açılışta güncel çizilir (ortadaki ±1 hemen, kalanlar arka planda). */
+    if (s_snap_tmr) lv_timer_pause(s_snap_tmr);
+    /* 2026-12-08 akşam (kullanıcı: "kadranlar parça parça geç geliyor"): görüntüler silinmez, hazır bekler; sonraki
+     * açılışta anında görünür, arka planda tazelenir (s_snap_eski). Gece: yalnız seçilen kadranın ±2 komşusu kalır. */
+    snap_uzaklari_birak();
     s_face_mode = MODE_NORMAL;
     s_sel_down = false;
     s_sel_swiped_recent = false;
@@ -2308,13 +2053,19 @@ static void exit_selector(void)
      * görünür olmalı, aksi halde gizli. Bu satır olmadığı için "Cikislar"
      * seçildikten sonra siyah ekran çıkıyordu. */
     if (s_io_layer) {
-        if (s_face_index == FACE_IO_CONTROL)
+        if (face_is_mod(s_face_index)) {
             lv_obj_clear_flag(s_io_layer, LV_OBJ_FLAG_HIDDEN);
-        else
+            face_modular_set_variant((int)s_face_index - FACE_IO_CONTROL);
+        } else
             lv_obj_add_flag(s_io_layer, LV_OBJ_FLAG_HIDDEN);
     }
     update_selector_ui();
     if (s_face) { freeze_frame(); lv_obj_invalidate(s_face); }
+}
+
+void watchface_app_close_selector(void)
+{
+    if (s_face_mode == MODE_SELECTOR) { ESP_LOGI(TAG, "kadran secici kapatildi (dis)"); exit_selector(); }
 }
 
 static void face_event_cb(lv_event_t* e)
@@ -2334,7 +2085,7 @@ static void face_event_cb(lv_event_t* e)
         lv_indev_t* indev = lv_indev_get_act();
         if (indev) {
             lv_dir_t gdir = lv_indev_get_gesture_dir(indev);
-            if (gdir == LV_DIR_BOTTOM) {
+            if (gdir == LV_DIR_BOTTOM && !(NOTIF_SHEET_ON)) {   /* 2026-12-05: kadranın kendi CC'si yerine genel üst kenar hareketi */
                 /* Swipe zone DRAG aktive olduysa veya yeni release oldu (250 ms
                  * suppress) → çift cc_open'ı önle. Zone fallback olarak gesture
                  * yine geçerli (zone'un dışında orta-ekrandan swipe için). */
@@ -2422,7 +2173,11 @@ static void face_event_cb(lv_event_t* e)
                     /* Long-press jitter tolerance: 2 → 12 px. FT3168 jitter
                      * 5 px'i aşıyordu → adx_now>2 → long-press hiç fire
                      * etmiyor → "ilk denemede algılamıyor" hissi. */
+#if defined(WF_HOLD_MS)
+                    if (adx_now <= 12 && ady_now <= 12 && now - s_hold_start_us >= (int64_t)(WF_HOLD_MS) * 1000) {
+#else
                     if (adx_now <= 12 && ady_now <= 12 && now - s_hold_start_us >= 420000) {
+#endif
                         enter_selector();
                         s_hold_fired = true;
                         /* Tight belt-and-suspenders window; release-after-hold is
@@ -2432,7 +2187,18 @@ static void face_event_cb(lv_event_t* e)
                         return;
                     }
                 } else {
+#if defined(WF_HOLD_MS)
+                    /* 2026-12-05: hareketsiz basılı tutma şartı her kadranda (kaydırma seçiciyi açmasın) */
+                    {
+                        lv_indev_t* in2 = lv_indev_get_act(); lv_point_t p2 = {0, 0};
+                        if (in2) lv_indev_get_point(in2, &p2);
+                        int mx = LV_ABS((int)p2.x - (int)s_norm_x0), my = LV_ABS((int)p2.y - (int)s_norm_y0);
+                        if (s_norm_x0 >= 0 && (mx > 12 || my > 12)) { s_hold_down = false; }
+                    }
+                    if (s_hold_down && now - s_hold_start_us >= (int64_t)(WF_HOLD_MS) * 1000) {
+#else
                     if (now - s_hold_start_us >= 420000) {
+#endif
                         enter_selector();
                         s_hold_fired = true;
                         s_sel_ignore_click_until_us = now + 120000;
@@ -2470,6 +2236,14 @@ static void face_event_cb(lv_event_t* e)
     }
 
     if (code == LV_EVENT_LONG_PRESSED) {
+        /* 2026-12-06: seçici açıkken LVGL uzun basışı yok sayılır. Arayüz bir kare takılınca kısa dokunuş da
+         * LONG_PRESSED alıyor; eski kod 120 ms yutma penceresi açıp o dokunuşun bırakılmasını (seçim) yutuyordu. */
+        if (s_face_mode == MODE_SELECTOR) return;
+#if defined(WF_HOLD_MS)
+        /* LVGL'in uzun basışı (genel 200 ms, menü düzenleme için) kadran seçiciyi çok erken açıyordu;
+         * seçici yalnız yukarıdaki kendi zamanlayıcısıyla (WF_HOLD_MS, hareketsiz) açılır. */
+        if (s_face_mode != MODE_SELECTOR) return;
+#endif
         if (s_face_mode != MODE_SELECTOR && s_face_index == FACE_ACTIVITY) {
             return;
         }
@@ -2663,6 +2437,9 @@ static void face_event_cb(lv_event_t* e)
             if (delta_x != 0 && s_face) {
                 selector_apply_pose();
                 freeze_frame();
+#if SK
+                if (!sk_ciz())   /* 2026-12-07: sürükleme kompozitörde */
+#endif
                 lv_obj_invalidate(s_face);
             }
             return;
@@ -2671,6 +2448,10 @@ static void face_event_cb(lv_event_t* e)
         if (code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST) {
             if (s_sel_ignore_release_once) {
                 s_sel_ignore_release_once = false;
+                /* 2026-12-06: uzun basıştan sonra LVGL CLICKED göndermez; "sonraki tıklamayı yut" bayrağı burada
+                 * temizlenmezse kullanıcının seçicideki İLK gerçek dokunuşu yutuluyordu (iki kez dokunmak gerekiyordu). */
+                s_ignore_next_selector_click = false;
+                s_sel_ignore_click_until_us = esp_timer_get_time() + 150000;
                 s_sel_down = false;
                 s_sel_x0 = -1;
                 s_sel_y0 = -1;
@@ -2744,6 +2525,9 @@ static void face_event_cb(lv_event_t* e)
                 //      drag oldu demek, click suppressed.
                 bool no_drag_recent = (s_sel_last_drag_us == 0) ||
                                        ((now - s_sel_last_drag_us) >= 200000);
+                ESP_LOGD(TAG, "secici birakma: adx=%d ady=%d dragged=%d nodrag=%d ign_next=%d ign_win=%d del=%d",
+                         adx, ady, (int)s_sel_dragged, (int)no_drag_recent, (int)s_ignore_next_selector_click,
+                         (int)(now < s_sel_ignore_click_until_us), (int)s_sel_delete_mode);
                 if (adx < 4 && ady < 4 && !s_sel_dragged && no_drag_recent) {
                     // Disarm — any synthetic CLICKED that follows will no-op.
                     s_sel_click_armed = false;
@@ -2867,7 +2651,7 @@ static void draw_digital_thumb(lv_layer_t* layer,
 
     // ── Dikey ortalama: font'un gerçek line_height'ına göre hesapla ──────────
     int32_t lh      = (int32_t)font->line_height;   // gerçek piksel yüksekliği
-    int32_t row_gap = 10;                            // watch/dakika arası boşluk (canvas piksel)
+    int32_t row_gap = 10;                            // saat/dakika arası boşluk (canvas piksel)
     int32_t total_h = lh * 2 + row_gap;
     int32_t row1_y  = oy + (oh - total_h) / 2;      // dikey olarak tam ortalı
     int32_t row2_y  = row1_y + lh + row_gap;
@@ -2930,35 +2714,16 @@ static void draw_activity_thumb(lv_layer_t *layer,
                                 int32_t ox, int32_t oy, int32_t ow, int32_t oh,
                                 float scl)
 {
-#ifdef BOARD_VARIANT_LCD128
-    /* 163px selector kartı: fontlar ölçeklenemediği için küçük sabitler
-     * (cihaz testi 2026-07-13: 40/44px fontlar karttan taşıyordu). */
-    const lv_font_t* F_TIME = &lv_font_montserrat_16;
-    const lv_font_t* F_STAT = &lv_font_montserrat_20;
-    const lv_font_t* F_DATE = &lv_font_montserrat_12;
-    const int32_t TIME_W = 84, STAT_W = 46, STAT_H = 24;
-    const int32_t STATS_GAP = (int32_t)(28 * scl) + 8;
-#else
     const lv_font_t* F_TIME = &lv_font_montserrat_40;
     const lv_font_t* F_STAT = &lv_font_montserrat_44;
     const lv_font_t* F_DATE = &lv_font_montserrat_22;
     const int32_t TIME_W = 180, STAT_W = 120, STAT_H = 70;
     const int32_t STATS_GAP = (int32_t)(62 * scl);
-#endif
 
     // --- 1. HALKALARIN ÇİZİMİ (Full Screen Oranları) ---
-#ifdef BOARD_VARIANT_LCD128
-    /* 240 kartta 24px halka üçüncü halkayı yutuyordu (r3≈2px) — inceltildi. */
-    int32_t rw = (int32_t)(14 * scl);
-#else
     int32_t rw = (int32_t)(24 * scl);
-#endif
     int32_t rcx = ox + (int32_t)(ow * 0.33f);
-#ifdef BOARD_VARIANT_LCD128
-    int32_t rcy = oy + (int32_t)(oh * 0.54f);   /* tarih için altta yer aç */
-#else
     int32_t rcy = oy + (int32_t)(oh * 0.58f);
-#endif
     int32_t br = (int32_t)(ow * 0.26f);
 
     lv_draw_arc_dsc_t arc;
@@ -3015,17 +2780,9 @@ static void draw_activity_thumb(lv_layer_t *layer,
     dsc_lbl.font = F_TIME;
     dsc_lbl.color = lv_color_white();
     dsc_lbl.text = "10:09:30";
-#ifdef BOARD_VARIANT_LCD128
-    /* İkonlar kaldırıldı → saat orijinal tasarımdaki gibi SAĞA hizalı,
-     * 170/00/06 kolonuyla aynı hatta (kullanıcı isteği 2026-07-13). */
-    dsc_lbl.align = LV_TEXT_ALIGN_RIGHT;
-    lv_area_t a_time = {right_edge - TIME_W, oy + (int32_t)(oh * 0.20f),
-                        right_edge, oy + (int32_t)(oh * 0.32f)};
-#else
     dsc_lbl.align = LV_TEXT_ALIGN_RIGHT;
     // x1'i iyice sola aldık (right_edge - 180) ki yazı sığsın
     lv_area_t a_time = {right_edge - TIME_W, oy + (int32_t)(oh * 0.22f), right_edge, oy + (int32_t)(oh * 0.35f)};
-#endif
     lv_draw_label(layer, &dsc_lbl, &a_time);
 
     // İstatistik Rakamları (Dikey Hizalı)
@@ -3056,36 +2813,20 @@ static void draw_activity_thumb(lv_layer_t *layer,
     // Tarih (Alt Orta)
     dsc_lbl.font = F_DATE;
     dsc_lbl.color = lv_color_white();
-#ifdef BOARD_VARIANT_LCD128
-    /* Dar yuvarlak kartta uzun tarih sığmıyor → sadece gün adı; alt-orta. */
-    dsc_lbl.text = "THURSDAY";
-    dsc_lbl.align = LV_TEXT_ALIGN_CENTER;
-    lv_area_t a_date = {ox, oy + (int32_t)(oh * 0.85f), ox + ow, oy + (int32_t)(oh * 0.95f)};
-#else
     dsc_lbl.text = "THURSDAY, APRIL 16";
     dsc_lbl.align = LV_TEXT_ALIGN_CENTER;
     lv_area_t a_date = {ox, oy + (int32_t)(oh * 0.90f), ox + ow, oy + (int32_t)(oh * 0.98f)};
-#endif
     lv_draw_label(layer, &dsc_lbl, &a_date);
 
-#ifndef BOARD_VARIANT_LCD128
     // --- 3. İKONLARIN ÇİZİMİ (MERKEZLEME DÜZELTİLDİ) ---
     lv_draw_rect_dsc_t bg_dsc;
     lv_draw_rect_dsc_init(&bg_dsc);
     bg_dsc.bg_color = lv_color_make(40, 40, 42);
     bg_dsc.radius = LV_RADIUS_CIRCLE;
 
-#ifdef BOARD_VARIANT_LCD128
-    /* Köşe daireleri yuvarlak kartın DIŞINA taşıyordu — içeri alındı;
-     * 2. iterasyon: 36 çok küçük kaldı (ikon nokta gibi) → 44. */
-    int32_t bg_sz = (int32_t)(44 * scl);
-    int32_t bg_y = oy + (int32_t)(38 * scl);
-    int32_t bg_pad = (int32_t)(34 * scl);
-#else
     int32_t bg_sz = (int32_t)(55 * scl);
     int32_t bg_y = oy + (int32_t)(35 * scl);
     int32_t bg_pad = (int32_t)(25 * scl);
-#endif
 
     // Sol Daire
     lv_area_t bg_l = {ox + bg_pad, bg_y, ox + bg_pad + bg_sz, bg_y + bg_sz};
@@ -3099,13 +2840,8 @@ static void draw_activity_thumb(lv_layer_t *layer,
     // İkon Görselleri (Dairenin tam ortasına yerleştirme)
     lv_draw_image_dsc_t img_dsc;
     lv_draw_image_dsc_init(&img_dsc);
-#ifdef BOARD_VARIANT_LCD128
-    img_dsc.scale_x = 155;
-    img_dsc.scale_y = 155;
-#else
     img_dsc.scale_x = 200;
     img_dsc.scale_y = 200;
-#endif
 
     const lv_image_dsc_t *cloud = &partly_cloud_icon;
     const lv_image_dsc_t *run   = &running_man_icon;
@@ -3136,10 +2872,6 @@ static void draw_activity_thumb(lv_layer_t *layer,
 
     img_dsc.src = run;
     lv_draw_image(layer, &img_dsc, &run_area);
-#endif /* !BOARD_VARIANT_LCD128 — 163px yuvarlak kartta köşe
-    * ikonları sığmıyor/karmaşa yaratıyordu (3 iterasyon denendi, cihaz testi
-    * 2026-07-13) → LCD128 thumb'ı ikonsuz sade tasarım. Tam ekran Activity
-    * kadranı ve AMOLED thumb'ı etkilenmez. */
 }
 
 static void draw_new_thumb(lv_layer_t* layer,
@@ -3191,21 +2923,13 @@ static void draw_delete_overlay(lv_layer_t* layer, const lv_area_t* /*card_area*
     d.text_local = 0;
     d.align = LV_TEXT_ALIGN_CENTER;
 
-#ifdef BOARD_VARIANT_LCD128
-    d.font = &lv_font_montserrat_28;
-#else
     d.font = &lv_font_montserrat_48;
-#endif
     d.color = lv_color_make(0xFF, 0x4D, 0x67);
     d.text = LV_SYMBOL_TRASH;
     lv_area_t a1 = {cx - 56, cy - 66, cx + 56, cy + 10};
     lv_draw_label(layer, &d, &a1);
 
-#ifdef BOARD_VARIANT_LCD128
-    d.font = &lv_font_montserrat_16;
-#else
     d.font = &lv_font_montserrat_28;
-#endif
     d.color = lv_color_white();
     d.text = "Delete";
     lv_area_t a2 = {cx - 66, cy + 12, cx + 66, cy + 58};
@@ -3215,7 +2939,7 @@ static void draw_delete_overlay(lv_layer_t* layer, const lv_area_t* /*card_area*
 // ── Snapshot helpers ───────────────────────────────────────────────────────────
 
 /**
- * Pre-render the analog face static elements (background + ticks + notif dot + logo)
+ * Pre-render the analog face static elements (background + ticks + notif dot)
  * at full screen size (SCR_W × SCR_H) into PSRAM.
  * Drawn ONCE on app start; per-frame render only draws the dynamic hands on top.
  * Reduces analog face per-frame GPU cost from ~130 draw ops to ~8 draw ops.
@@ -3229,14 +2953,14 @@ static void build_analog_base(void)
     uint32_t buf_size = stride * (uint32_t)SCR_H;
 
     if (!s_base_raw) {
-        s_base_raw = heap_caps_malloc(buf_size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        s_base_raw = heap_caps_aligned_alloc(64, buf_size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)  /* LV_DRAW_BUF_ALIGN=16: hizasızsa lv_draw_buf_init uyarı basar */;
         if (!s_base_raw) {
             ESP_LOGE(TAG, "Analog base alloc FAIL");
             return;
         }
     }
 
-    lv_result_t r = lv_draw_buf_init(&s_base_buf, SCR_W, SCR_H, cf,
+    lv_result_t r = nar_draw_buf_init(&s_base_buf, SCR_W, SCR_H, cf,
                                       stride, s_base_raw, buf_size);
     if (r != LV_RESULT_OK) {
         ESP_LOGE(TAG, "Analog base draw_buf_init FAIL");
@@ -3277,36 +3001,11 @@ static void build_analog_base(void)
                   ox0, oy0);
     }
 
-    // Notification dot (static — always red at 12 o'clock)
-    int32_t notif_y = (int32_t)oy0 + (int32_t)((TICK_MARGIN + 4) * scale + 5 * scale);
-    draw_circle(&layer, cx, notif_y, (int32_t)(5.0f * scale * 0.8f),
-                lv_color_make(0xFF, 0x3B, 0x30));
+    // 2026-12-07: bildirim noktası artık önbellekte değil; okunmamış + Notifications Indicator açıksa her karede
+    // (Apple kırmızı nokta). Bkz. analog çizimde "bildirim noktası".
 
     lv_canvas_finish_layer(canvas, &layer);
     lv_obj_delete(canvas);
-
-    // Logo — manual blit into PSRAM base buffer (bypasses LVGL A8 decoder).
-    // Must be done AFTER finish_layer so the LVGL batch has flushed.
-    if (!s_logo_metrics_ready) init_logo_metrics();
-    {
-#ifdef BOARD_VARIANT_LCD128
-        /* 240 ekranda logo (140px asset, 1:1 blit) merkeze taşıyordu —
-         * akrep/yelkovan pivotuna değiyordu (cihaz testi 2026-07-13).
-         * Tick'lerin hemen altına, pivottan uzağa çekildi. */
-        /* Blit bu varyantta LOGO_SCALE_256/256 küçültüyor → metrikler de
-         * aynı oranda. DROP=44: logo üstü 12-tick'in altından başlar
-         * (cihaz testiyle ayarlandı), pivota (y~114) değmez. */
-        const float LOGO_DROP = 44.0f;
-        int32_t logo_x = cx - ((s_logo_center_x * LOGO_SCALE_256) >> 8);
-        int32_t logo_y = (int32_t)roundf((float)notif_y + LOGO_DROP * scale)
-                         - ((s_logo_min_y * LOGO_SCALE_256) >> 8);
-#else
-        const float LOGO_DROP = 55.0f;
-        int32_t logo_x = cx - s_logo_center_x;
-        int32_t logo_y = (int32_t)roundf((float)notif_y + LOGO_DROP * scale) - s_logo_min_y;
-#endif
-        blit_corezzle_logo_rgb565(s_base_raw, stride, SCR_W, SCR_H, logo_x, logo_y);
-    }
 
     s_base_valid = true;
     ESP_LOGI(TAG, "Analog base built (%dx%d, %u bytes PSRAM)", SCR_W, SCR_H, buf_size);
@@ -3326,14 +3025,14 @@ static void build_face_snapshot(face_index_t face)
     uint32_t buf_size = stride * (uint32_t)SNAP_H;
 
     if (!s_snap_raw_ptr[face]) {
-        s_snap_raw_ptr[face] = heap_caps_malloc(buf_size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        s_snap_raw_ptr[face] = heap_caps_aligned_alloc(64, buf_size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
         if (!s_snap_raw_ptr[face]) {
             ESP_LOGE(TAG, "Snap alloc FAIL face=%d", (int)face);
             return;
         }
     }
 
-    lv_result_t r = lv_draw_buf_init(&s_snap_buf_obj[face], SNAP_W, SNAP_H, cf,
+    lv_result_t r = nar_draw_buf_init(&s_snap_buf_obj[face], SNAP_W, SNAP_H, cf,
                                       stride, s_snap_raw_ptr[face], buf_size);
     if (r != LV_RESULT_OK) {
         ESP_LOGE(TAG, "draw_buf_init FAIL face=%d", (int)face);
@@ -3385,7 +3084,11 @@ static void build_face_snapshot(face_index_t face)
             draw_activity_thumb(&layer, 0, 0, SNAP_W, SNAP_H, SEL_CARD_SCALE);
             break;
         case FACE_IO_CONTROL:                                              /* v1.2.1 */
-            draw_io_control_thumb(&layer, 0, 0, SNAP_W, SNAP_H, SEL_CARD_SCALE);
+        case FACE_ULTRA:
+        case FACE_GOLDEN:
+        case FACE_READY:
+        case FACE_LOCATION:
+            face_modular_draw_thumb(&layer, (int)face - FACE_IO_CONTROL, 0, 0, SNAP_W, SNAP_H, SEL_CARD_SCALE);
             break;
         case FACE_CUSTOM_0:
         case FACE_CUSTOM_1:
@@ -3423,12 +3126,13 @@ static void build_face_snapshot(face_index_t face)
     lv_obj_delete(canvas);
 
     s_snap_valid[face] = true;
+    s_snap_eski[face]  = false;
     ESP_LOGI(TAG, "Snapshot OK face=%d (%dx%d stride=%u)", (int)face, SNAP_W, SNAP_H, stride);
 }
 
 static void free_face_snapshots(void)
 {
-    for (int i = 0; i < (int)FACE_SLOT_COUNT; i++) {
+    for (int i = 0; i < (int)FACE_SNAP_CAP; i++) {
         if (s_snap_raw_ptr[i]) {
             heap_caps_free(s_snap_raw_ptr[i]);
             s_snap_raw_ptr[i] = NULL;
@@ -3443,12 +3147,27 @@ static void free_face_snapshots(void)
     s_base_valid = false;
 }
 
-static void draw_selector_side_thumb(lv_layer_t* layer,
-                                      float d_cards, int32_t x_off,
-                                      face_index_t face)
+/* 2026-12-07 (seçici kompozitörü): kart saydamlıkları ve kart dikdörtgenleri — LVGL çizimi (face_draw_cb /
+ * draw_selector_side_thumb) ve kompozitör karesi (sk_kare) aynı işlevleri kullanır. */
+/* 2026-12-08: Apple'ın kadran seçicisinde yan kadranlar karartılmaz, aynı parlaklıkta kayar. Karartma kompozitörde
+ * düz kopyanın iki katı sürüyordu (tam kare 18,7 ms / 9 ms); kapalıyken kartlar düz kopya ile çizilir. */
+#ifndef NAR_SECICI_KARARTMA
+#define NAR_SECICI_KARARTMA 0
+#endif
+static inline lv_opa_t sec_kart_opa(float t)
 {
-    if (fabsf(d_cards) > 1.5f) return;
+#if NAR_SECICI_KARARTMA
+    return (lv_opa_t)(LV_OPA_COVER - (int)(LV_OPA_COVER * 0.55f * t));
+#else
+    (void)t; return LV_OPA_COVER;
+#endif
+}
+static inline lv_opa_t sec_cerceve_opa(float t)  { return (lv_opa_t)(int)(LV_OPA_COVER * (1.0f - 0.3f * t)); }
 
+/* Yan kart: d_cards = (kart - s_sel_visual_pos). false: çizilmez (|d| > 1.5). kart: 279 x 341 (sw x sh). */
+static bool sec_yan_kart(float d_cards, lv_area_t* kart, float* t)
+{
+    if (fabsf(d_cards) > 1.5f) return false;
     // All cards same scale — no deformation
     float s   = SEL_CARD_SCALE;
     int32_t sw    = (int32_t)roundf((float)SCR_W * s);
@@ -3459,11 +3178,78 @@ static void draw_selector_side_thumb(lv_layer_t* layer,
     // Do NOT add x_off — that's only for the active card and would double-count.
     int32_t cx_c  = SCR_W/2 + (int32_t)roundf(d_cards * SEL_CARD_SPACING);
     int32_t ox    = cx_c - sw/2;
+    *kart = {ox, oy, ox+sw-1, oy+sh-1};
+    *t    = clampf_(fabsf(d_cards), 0.0f, 1.0f);
+    return true;
+}
 
-    float t   = clampf_(fabsf(d_cards), 0.0f, 1.0f);
+/* Orta kart (silme kaldırması yok): face_draw_cb'deki seçici dalının dx/dy/dw/dh hesabının aynısı (278 x 341). */
+static void sec_orta_kart(int32_t x_off, lv_area_t* kart)
+{
+    float scale = SEL_CARD_SCALE;
+    int32_t dw = (int32_t)(SCR_W * scale);
+    int32_t dh = (int32_t)(SCR_H * scale);
+    int32_t dx = (SCR_W - dw) / 2 + x_off;
+    int32_t dy = (SCR_H - dh) / 2 + (int32_t)s_draw_y_off;
+    *kart = {dx, dy, dx + dw - 1, dy + dh - 1};
+}
+
+static void draw_selector_side_thumb(lv_layer_t* layer,
+                                      float d_cards, int32_t x_off,
+                                      face_index_t face)
+{
+    (void)x_off;
+    lv_area_t card_area;
+    float t;
+    if (!sec_yan_kart(d_cards, &card_area, &t)) return;
+    float s   = SEL_CARD_SCALE;
+    const int32_t ox = card_area.x1, oy = card_area.y1;
+    const int32_t sw = lv_area_get_width(&card_area), sh = lv_area_get_height(&card_area);
     int32_t rad = (int32_t)roundf(CORNER_R * s);
 
-    lv_area_t card_area = {ox, oy, ox+sw-1, oy+sh-1};
+    /* 2026-12-07 (seçici hızı): hazır görüntü (yerleşik kadran anlık görüntüsü / özel kadran küçük resmi) varsa
+     * eski "1. çerçeve + 2. görüntü + 3. karartma dikdörtgeni + 4. çerçeve" yerine tek görüntü çizimi + çerçeve.
+     * Görüntülerin köşeleri zaten siyah (anlık görüntü siyaha temizlenir, özel küçük resim köşe maskeli) ve
+     * arka plan siyah: "görüntü (opak) + siyah %a karartma" = "görüntü, saydamlık 1-a" (piksel düzeyinde aynı
+     * karışım). Böylece kart başına bir tam kart karıştırma geçişi (279x341, yarıçap maskeli) ve iki çizim görevi
+     * kalkar; 1. adımdaki çerçeve zaten opak görüntünün altında kalıyordu. */
+    const lv_image_dsc_t* pre = NULL;
+    if ((int)face != face_new_idx()) {
+        if (face_is_custom((int)face)) {
+            int rel = custom_rel_for_face((int)face);
+            int slot = custom_slot_for_face((int)face);
+            if (rel >= 0 && slot >= 0 && slot < FACE_UPLOAD_MAX_SLOTS) {
+                if (!s_custom_thumb_raw[slot]) {
+                    const face_upload_slot_t* u = face_upload_get_slot(slot);
+                    if (u && u->buf && u->valid)
+                        ensure_custom_thumb(slot, (const uint16_t*)u->buf);
+                }
+                if (s_custom_thumb_raw[slot]) pre = &s_custom_thumb_obj[slot];
+            }
+        } else if (s_snap_valid[face] && s_snap_raw_ptr[face]) {
+            pre = (const lv_image_dsc_t*)&s_snap_buf_obj[face];
+        }
+    }
+    if (pre) {
+        lv_draw_image_dsc_t img_dsc;
+        lv_draw_image_dsc_init(&img_dsc);
+        img_dsc.src = pre;
+        img_dsc.opa = sec_kart_opa(t);
+        /* görüntü alanı = görüntünün kendi boyu (SNAP_W 278, kart sw 279: fazla sütun kaynağın dışından okunurdu) */
+        lv_area_t ia = {ox, oy, ox + (int32_t)pre->header.w - 1, oy + (int32_t)pre->header.h - 1};
+        img_dsc.image_area = ia;
+        lv_draw_image(layer, &img_dsc, &ia);
+
+        lv_draw_rect_dsc_t bdr;
+        lv_draw_rect_dsc_init(&bdr);
+        bdr.bg_opa       = LV_OPA_TRANSP;
+        bdr.radius       = rad;
+        bdr.border_color = lv_color_make(0x60, 0x60, 0x70);
+        bdr.border_width = 2;
+        bdr.border_opa   = sec_cerceve_opa(t);
+        lv_draw_rect(layer, &bdr, &card_area);
+        return;
+    }
 
     // 1. Card background — clearly different from AMOLED black so rounded frame is visible
     lv_draw_rect_dsc_t bg;
@@ -3539,7 +3325,11 @@ static void draw_selector_side_thumb(lv_layer_t* layer,
             draw_activity_thumb(layer, ox, oy, sw, sh, s);
             break;
         case FACE_IO_CONTROL:                                /* v1.2.1 */
-            draw_io_control_thumb(layer, ox, oy, sw, sh, s);
+        case FACE_ULTRA:
+        case FACE_GOLDEN:
+        case FACE_READY:
+        case FACE_LOCATION:
+            face_modular_draw_thumb(layer, (int)face - FACE_IO_CONTROL, ox, oy, sw, sh, s);
             break;
         default:
             break;
@@ -3564,13 +3354,34 @@ static void draw_selector_side_thumb(lv_layer_t* layer,
         bdr.radius      = rad;
         bdr.border_color = lv_color_make(0x60, 0x60, 0x70);
         bdr.border_width = 2;
-        bdr.border_opa   = (lv_opa_t)(int)(LV_OPA_COVER * (1.0f - 0.3f * t));
+        bdr.border_opa   = sec_cerceve_opa(t);
         lv_draw_rect(layer, &bdr, &card_area);
     }
 }
 
 // ─── Main draw callback ───────────────────────────────────────────────────────
 // ─── Main draw callback ───────────────────────────────────────────────────────
+/* 2026-12-04 (performans): analog kadranda saniye ibresi için her 30 ms'de TÜM ekran geçersiz kılınıyordu
+ * (410x502, kare başına ~48 ms çizim → UI görevi sürekli %100, ~19 kare/sn, dokunmatik gecikmeli).
+ * Artık ibre açıları zamanlayıcıda bir kez hesaplanıp kareye sabitlenir; normal durumda yalnız saniye
+ * ibresinin eski + yeni konumunu saran dikdörtgen yeniden çizilir. Akrep/yelkovan 10 sn'de bir adım atar
+ * ve o anda tüm kadran çizilir (kısmi çizimde ibre kırılması olmasın diye açıları adımlıdır). */
+bool             g_wf_partial = true;           /* teşhis: wf kismi 0 → her karede tam kadran */
+static bool      s_fa_valid   = false;          /* kareye sabitlenmiş açılar geçerli mi */
+static float     s_fa_sec = 0.0f, s_fa_min = 0.0f, s_fa_hour = 0.0f;
+static bool      s_hand_bbox_valid = false;
+static lv_area_t s_hand_bbox;
+static long      s_fa_step = -1;                 /* son tam çizimin 10 sn'lik adımı */
+
+static void sec_hand_bbox_(float a, int32_t cx, int32_t cy, lv_area_t* out)
+{
+    int32_t x1 = px_(a, -(float)S_TAIL, cx), y1 = py_(a, -(float)S_TAIL, cy);
+    int32_t x2 = px_(a, 210.0f, cx),         y2 = py_(a, 210.0f, cy);
+    const int32_t m = 6;                         /* çizgi kalınlığı + yuvarlak uç + kenar yumuşatma payı */
+    out->x1 = LV_MIN(LV_MIN(x1, x2), cx - 8) - m;  out->x2 = LV_MAX(LV_MAX(x1, x2), cx + 8) + m;
+    out->y1 = LV_MIN(LV_MIN(y1, y2), cy - 8) - m;  out->y2 = LV_MAX(LV_MAX(y1, y2), cy + 8) + m;
+}
+
 static void face_draw_cb(lv_event_t *e)
 {
     lv_layer_t *layer = lv_event_get_layer(e);
@@ -3600,6 +3411,11 @@ static void face_draw_cb(lv_event_t *e)
         sec_a = 30.0f / 60.0f * (2.0f * (float)M_PI);
         min_a = 9.5f / 60.0f * (2.0f * (float)M_PI);
         hour_a = (10.0f + 9.5f / 60.0f) / 12.0f * (2.0f * (float)M_PI);
+    }
+    else if (s_fa_valid && s_face_index == FACE_ANALOG)
+    {
+        /* açılar anim_timer_cb'de kareye sabitlendi (kısmi çizimde tüm şeritler aynı açıyı görür) */
+        sec_a = s_fa_sec; min_a = s_fa_min; hour_a = s_fa_hour;
     }
     else
     {
@@ -3633,12 +3449,16 @@ static void face_draw_cb(lv_event_t *e)
         hour_a = (float)(h_flow / 12.0 * (2.0 * M_PI));
     }
 
-    /* 1. Ekranı Temizle (Siyah Arka Plan) */
-    lv_draw_rect_dsc_t bg_dsc;
-    lv_draw_rect_dsc_init(&bg_dsc);
-    bg_dsc.bg_color = lv_color_black();
-    lv_area_t full_scr = {0, 0, SCR_W - 1, SCR_H - 1};
-    lv_draw_rect(layer, &bg_dsc, &full_scr);
+    /* 1. Ekranı Temizle (Siyah Arka Plan). 2026-12-07 (seçici hızı): seçicide atlanır: ekran nesnesinin kendi
+     * arka planı zaten opak siyah (on_start: screen bg_color siyah, bg_opa COVER) ve her şeritte önce o çizilir;
+     * bu ikinci tam ekran dolgusu karede 410x502 piksellik boşa yazma + şerit başına bir çizim göreviydi. */
+    if (s_face_mode != MODE_SELECTOR) {
+        lv_draw_rect_dsc_t bg_dsc;
+        lv_draw_rect_dsc_init(&bg_dsc);
+        bg_dsc.bg_color = lv_color_black();
+        lv_area_t full_scr = {0, 0, SCR_W - 1, SCR_H - 1};
+        lv_draw_rect(layer, &bg_dsc, &full_scr);
+    }
 
     float scale = (s_face_mode == MODE_SELECTOR) ? SEL_CARD_SCALE : s_draw_scale;
     if (scale < 0.68f) scale = 0.68f;
@@ -3691,7 +3511,7 @@ static void face_draw_cb(lv_event_t *e)
             bdr.radius       = card_rad;
             bdr.border_color = lv_color_make(0x60, 0x60, 0x70);
             bdr.border_width = 2;
-            bdr.border_opa   = (lv_opa_t)(int)(LV_OPA_COVER * (1.0f - 0.3f * t_center_n));
+            bdr.border_opa   = sec_cerceve_opa(t_center_n);
             lv_draw_rect(layer, &bdr, &card_area);
             return;
         }
@@ -3706,13 +3526,22 @@ static void face_draw_cb(lv_event_t *e)
                     if (u && u->buf && u->valid)
                         ensure_custom_thumb(slot, (const uint16_t*)u->buf);
                 }
+                /* 2026-12-07 (seçici hızı): karartma, silme göstergesi yoksa görüntünün saydamlığına katılır (yan
+                 * kartlardaki gibi; siyah zemin üzerinde aynı sonuç). Silme göstergesi varsa eski sıra korunur
+                 * (gösterge de karartılsın). */
+                const bool del_ui_c = (s_sel_delete_mode || s_sel_delete_reveal > 0.01f);
+                const float t_c = clampf_(fabsf(s_frame_x_off) / SEL_CARD_SPACING, 0.0f, 1.0f);
+                const bool dim_in_img_c = !del_ui_c && s_custom_thumb_raw[slot];
                 lv_draw_image_dsc_t img_dsc;
                 lv_draw_image_dsc_init(&img_dsc);
-                img_dsc.opa = LV_OPA_COVER;
+                img_dsc.opa = dim_in_img_c ? sec_kart_opa(t_c) : (lv_opa_t)LV_OPA_COVER;
                 if (s_custom_thumb_raw[slot]) {
                     img_dsc.src        = &s_custom_thumb_obj[slot];
-                    img_dsc.image_area = card_area;
-                    lv_draw_image(layer, &img_dsc, &card_area);
+                    lv_area_t ia = {card_area.x1, card_area.y1,
+                                    card_area.x1 + (int32_t)s_custom_thumb_obj[slot].header.w - 1,
+                                    card_area.y1 + (int32_t)s_custom_thumb_obj[slot].header.h - 1};
+                    img_dsc.image_area = ia;
+                    lv_draw_image(layer, &img_dsc, &ia);
                 } else {
                     img_dsc.src = &s_custom_buf_obj[rel];
                     int32_t sc_x = (256 * dw) / FACE_UPLOAD_W;
@@ -3733,8 +3562,8 @@ static void face_draw_cb(lv_event_t *e)
                 }
 
                 /* Custom face center: dim + border continuous-with-side (see snapshot blit). */
-                float t_center_c = clampf_(fabsf(s_frame_x_off) / SEL_CARD_SPACING, 0.0f, 1.0f);
-                if (t_center_c > 0.001f) {
+                float t_center_c = t_c;
+                if (t_center_c > 0.001f && !dim_in_img_c) {
                     lv_draw_rect_dsc_t dim;
                     lv_draw_rect_dsc_init(&dim);
                     dim.bg_color = lv_color_black();
@@ -3749,7 +3578,7 @@ static void face_draw_cb(lv_event_t *e)
                 bdr.radius       = card_rad;
                 bdr.border_color = lv_color_make(0x60, 0x60, 0x70);
                 bdr.border_width = 2;
-                bdr.border_opa   = (lv_opa_t)(int)(LV_OPA_COVER * (1.0f - 0.3f * t_center_c));
+                bdr.border_opa   = sec_cerceve_opa(t_center_c);
                 lv_draw_rect(layer, &bdr, &card_area);
                 return;
             }
@@ -3757,12 +3586,16 @@ static void face_draw_cb(lv_event_t *e)
 
         // Built-in center card: snapshot blit fast-path
         if (s_snap_valid[s_frame_center] && s_snap_raw_ptr[s_frame_center]) {
+            /* 2026-12-07 (seçici hızı): karartma görüntü saydamlığına katıldı (aşağıdaki not); ayrı yarıçap
+             * maskeli karartma dikdörtgeni yok. */
+            float t_center = clampf_(fabsf(s_frame_x_off) / SEL_CARD_SPACING, 0.0f, 1.0f);
             lv_draw_image_dsc_t img_dsc;
             lv_draw_image_dsc_init(&img_dsc);
             img_dsc.src        = &s_snap_buf_obj[s_frame_center];
-            img_dsc.opa        = LV_OPA_COVER;
-            img_dsc.image_area = card_area;
-            lv_draw_image(layer, &img_dsc, &card_area);
+            img_dsc.opa        = sec_kart_opa(t_center);
+            lv_area_t ia = {card_area.x1, card_area.y1, card_area.x1 + SNAP_W - 1, card_area.y1 + SNAP_H - 1};
+            img_dsc.image_area = ia;
+            lv_draw_image(layer, &img_dsc, &ia);
 
             /* Center-card dim overlay — visual_pos kart-merkezini geçtiği an center
              * face flip oluyor. Eski hal: side kart dim=0.55*t*255 (t∈[0.5,1.5]),
@@ -3771,15 +3604,6 @@ static void face_draw_cb(lv_event_t *e)
              * Şimdi center kartın dimi t_center = |x_off|/spacing (∈[0,0.5]) ile
              * scale ediliyor → crossover sınırında her iki face de aynı parlaklıkta
              * (~70), continuous brightness curve. Apple Watch carousel hissi. */
-            float t_center = clampf_(fabsf(s_frame_x_off) / SEL_CARD_SPACING, 0.0f, 1.0f);
-            if (t_center > 0.001f) {
-                lv_draw_rect_dsc_t dim;
-                lv_draw_rect_dsc_init(&dim);
-                dim.bg_color = lv_color_black();
-                dim.bg_opa   = (lv_opa_t)(int)(LV_OPA_COVER * 0.55f * t_center);
-                dim.radius   = card_rad;
-                lv_draw_rect(layer, &dim, &card_area);
-            }
 
             /* Border: side kart formülü ile uyumlu (same color, opa=1-0.3*t).
              * Önceki sabit COVER + farklı color (0x55 vs 0x60) crossover'da hop
@@ -3790,7 +3614,7 @@ static void face_draw_cb(lv_event_t *e)
             bdr.radius       = card_rad;
             bdr.border_color = lv_color_make(0x60, 0x60, 0x70);
             bdr.border_width = 2;
-            bdr.border_opa   = (lv_opa_t)(int)(LV_OPA_COVER * (1.0f - 0.3f * t_center));
+            bdr.border_opa   = sec_cerceve_opa(t_center);
             lv_draw_rect(layer, &bdr, &card_area);
             return;  // Snapshot blitted — skip all live rendering
         }
@@ -3845,13 +3669,7 @@ static void face_draw_cb(lv_event_t *e)
     {
         int32_t rcx = dx + (int32_t)(dw * 0.33f);
         int32_t rcy = dy + (int32_t)(dh * (s_face_mode == MODE_SELECTOR ? 0.62f : 0.58f));
-#ifdef BOARD_VARIANT_LCD128
-        /* 240 ekranda 24px halka üçüncü halkayı yutuyor (r3~2px) —
-         * thumb'daki fix'in tam ekran karşılığı. */
-        int32_t rw = (int32_t)(14 * scale);
-#else
         int32_t rw = (int32_t)(24 * scale);
-#endif
         int32_t br = (int32_t)(dw * 0.26f);
 
         lv_draw_arc_dsc_t arc;
@@ -3866,15 +3684,20 @@ static void face_draw_cb(lv_event_t *e)
         arc.end_angle = 360;
         arc.radius = br;
         lv_draw_arc(layer, &arc);
-        int32_t move_seg1 = (280 * 65) / 100;
-        arc.color = lv_color_hex(0xF20D3E);
-        arc.start_angle = 270;
-        arc.end_angle = 270 + move_seg1;
-        lv_draw_arc(layer, &arc);
-        arc.color = lv_color_hex(0xFD1D82);
-        arc.start_angle = 270 + move_seg1;
-        arc.end_angle = 270 + 280;
-        lv_draw_arc(layer, &arc);
+        act_refresh();
+        const int32_t mv = act_sweep(s_act.kcal, ACT_MOVE_GOAL), ex = act_sweep(s_act.ex_min, ACT_EX_GOAL),
+                      st = act_sweep(s_act.stand_h, ACT_STAND_GOAL);
+        int32_t move_seg1 = (mv * 65) / 100;
+        if (mv > 2) {
+            arc.color = lv_color_hex(0xF20D3E);
+            arc.start_angle = 270;
+            arc.end_angle = 270 + move_seg1;
+            lv_draw_arc(layer, &arc);
+            arc.color = lv_color_hex(0xFD1D82);
+            arc.start_angle = 270 + move_seg1;
+            arc.end_angle = 270 + mv;
+            lv_draw_arc(layer, &arc);
+        }
 
         int32_t r2 = br - rw - 4;
         arc.radius = r2;
@@ -3884,8 +3707,8 @@ static void face_draw_cb(lv_event_t *e)
         lv_draw_arc(layer, &arc);
         arc.color = lv_color_make(183, 255, 52);
         arc.start_angle = 270;
-        arc.end_angle = 270 + 190;
-        lv_draw_arc(layer, &arc);
+        arc.end_angle = 270 + ex;
+        if (ex > 2) lv_draw_arc(layer, &arc);
 
         int32_t r3 = r2 - rw - 4;
         arc.radius = r3;
@@ -3895,8 +3718,8 @@ static void face_draw_cb(lv_event_t *e)
         lv_draw_arc(layer, &arc);
         arc.color = lv_color_make(63, 215, 255);
         arc.start_angle = 270;
-        arc.end_angle = 270 + 130;
-        lv_draw_arc(layer, &arc);
+        arc.end_angle = 270 + st;
+        if (st > 2) lv_draw_arc(layer, &arc);
         return;
     }
 
@@ -3930,12 +3753,6 @@ static void face_draw_cb(lv_event_t *e)
                           (int)(10 * scale), (int)(2 * scale),
                           (float)ox0, (float)oy0);
             }
-            int32_t notif_y_fb = oy0 + (int32_t)((TICK_MARGIN + 4) * scale + 5 * scale);
-            draw_circle(layer, cx, notif_y_fb, (int32_t)(5 * scale * 0.8f),
-                        lv_color_make(0xFF, 0x3B, 0x30));
-            /* Logo skipped on this fallback — LVGL A8 decoder can't allocate
-             * a 24.5 KB decode buffer from regular heap. The base-buffer
-             * path (blit_corezzle_logo_rgb565) handles it instead. */
         } else {
             // ── SELECTOR FALLBACK (snapshot not ready): 12 ticks only ──────────────
             for (int i = 0; i < 12; i++) {
@@ -3945,6 +3762,12 @@ static void face_draw_cb(lv_event_t *e)
                           (int)(10 * scale), (int)(2 * scale),
                           (float)ox0, (float)oy0);
             }
+        }
+
+        // ── bildirim noktası (2026-12-07): okunmamış varsa ve Notifications Indicator açıksa (Apple) ─────────
+        if (s_face_mode == MODE_NORMAL && notif_prefs_indicator() && notification_store_unread_count() > 0) {
+            int32_t notif_y = oy0 + (int32_t)((TICK_MARGIN + 4) * scale + 5 * scale);
+            draw_circle(layer, cx, notif_y, (int32_t)(5 * scale * 0.8f), lv_color_make(0xFF, 0x3B, 0x30));
         }
 
         // ── DYNAMIC: hands + center cap (always drawn in normal mode) ─────────────
@@ -3973,6 +3796,436 @@ static void face_draw_cb(lv_event_t *e)
         draw_circle(layer, cx, cy, (int32_t)(2.0f * scale), lv_color_black());
     }
 }
+
+// ─── Seçici kayması kompozitörde (2026-12-07) ────────────────────────────────
+/* Kadran seçicide kayma (parmakla sürükleme + yaylanma animasyonu) süresince LVGL çizmez; her karede kompozitör
+ * (services/kompozitor.cpp, "sahne", tür KOMP_SAHNE_SECICI) ekranı doğrudan bantlara yazar:
+ *   siyah zemin + yan kartlar + orta kart (hazır RGB565 kadran görüntüleri: s_snap_raw_ptr / özel kadran küçük resmi)
+ *   + kart kenarlıkları + başlık + Edit düğmesi.
+ * Konumlar sec_poz_hesapla / sec_yan_kart / sec_orta_kart / sec_ui_geo'dan (LVGL yolunun kullandığı işlevler),
+ * saydamlıklar sec_kart_opa / sec_cerceve_opa'dan. Çizim LVGL'in siyah zemindeki karışımının birebir karşılığı:
+ *   - kart karartması: görüntü opa'sı → lv_color_16_16_mix(k, 0, opa) (KOMP_SPR_LVKARART); ölçek sabit (0,68), boy
+ *     başına kopya gerekmez, karartma gönderimde hesaplanır (2 piksel / 32 bit, bayt çevirmeyle birlikte).
+ *   - kenarlık: LVGL'in maske işleviyle (lv_draw_sw_mask_radius) bir kez üretilmiş kapsama; köşelerde
+ *     LV_OPA_MIX2(kapsama, opa), düz kenarlarda opa (draw_border_complex ile aynı) (KOMP_SPR_ALFA).
+ *   - başlık / düğme: nesnenin RGB565 anlık görüntüsü (siyah zemine LVGL çizdi), satır başına siyah olmayan aralık.
+ *   - "New" kartı (NAR_SECICI_KOMP_YENI=1): draw_new_thumb bir kez görüntüye çizilir (yan: iç çerçeveli 279 px,
+ *     orta: 278 px). LVGL yolu bu kartı karartma dikdörtgeniyle karartır; burada görüntü opa'sıyla (fark ≤ 1 LSB).
+ * Hareket mantığı (dokunma, hız, yaylanma) hiç değişmez: anim_timer_cb / PRESSING durumu günceller, kompozitör her
+ * karede (15 ms) o anki durumu okur. Sürükleme + yaylanma bitince (3 kare hareketsiz) LVGL'e dönülür (tam ekran bir
+ * kare). Silme göstergesi (Edit → silme / yukarı sürükleme), Cancel, eksik görüntü, görünür başka nesne → eski yol.
+ * Bellek: seçici açıkken PSRAM ~0,7 MB (kenarlık maskeleri 2 x 95 KB, New 2 x 190 KB, başlıklar + düğme ~0,1 MB);
+ * seçici kapanınca bırakılır. Bütçe NAR_SECICI_KOMP_BUTCE, PSRAM'de en az NAR_SECICI_KOMP_PSRAM_PAY boş kalır;
+ * tutmazsa seçici bu açılışta eski yolla çalışır. İç RAM'e ekleme yok. NAR_SECICI_KOMP=0 → eski yol birebir. */
+#if SK
+#include "src/draw/sw/lv_draw_sw_mask_private.h"
+#include "src/core/lv_obj_draw_private.h"   /* lv_obj_get_ext_draw_size (lv_snapshot ile aynı alan) */
+#include "src/misc/lv_area_private.h"       /* lv_area_intersect */
+
+#ifndef NAR_SECICI_KOMP_BUTCE
+#define NAR_SECICI_KOMP_BUTCE     (1024u * 1024u)   /* seçici görüntüleri üst sınırı (~0,7 MB kullanılır) */
+#endif
+#ifndef NAR_SECICI_KOMP_PSRAM_PAY
+#define NAR_SECICI_KOMP_PSRAM_PAY (512u * 1024u)    /* ayırmadan sonra PSRAM'de en az bu kadar boş kalsın (2026-12-08: 1 MB → 512 KB) */
+#endif
+#ifndef NAR_SECICI_KOMP_YENI
+#define NAR_SECICI_KOMP_YENI 1    /* 1: "New" kartı da kompozitörde; 0: New görünürken eski yol */
+#endif
+#define SK_BASLIK_N  12
+#define SK_KENAR_W   2            /* kart kenarlığı (bdr.border_width) */
+
+typedef struct {
+    uint16_t*   px;      /* w x h RGB565 (LVGL siyah zemine çizdi) */
+    uint16_t*   sp;      /* 2 x h: satır başına siyah olmayan [x0, x1) */
+    uint16_t    w, h;
+    int16_t     ext;     /* görüntünün nesne kenarından taşması (ext_draw_size) */
+    int16_t     nw;      /* nesne genişliği (başlık ortalaması) */
+    const char* ad;      /* başlık metni (selector_face_name sabit dizesi) */
+} sk_resim_t;
+
+/* iç RAM'e ekleme yok: durum yapısı da PSRAM'de (EXT_RAM_BSS_ATTR, açılışta sıfırlanır) */
+EXT_RAM_BSS_ATTR static struct {
+    bool       hazir, hata;
+    size_t     bayt;
+    uint8_t*   kenar_al[2];        /* kapsama: 0 yan kart (279 px), 1 orta kart (278 px) */
+    uint16_t*  kenar_sp[2][2];     /* [tür][sol yarı, sağ yarı] satır aralıkları */
+    uint16_t   kenar_w[2];
+    uint16_t*  yeni[2];            /* "New" kartı: 0 yan (iç çerçeveli), 1 orta */
+    uint16_t   yeni_w[2];
+    sk_resim_t baslik[SK_BASLIK_N];
+    int        baslik_n;
+    sk_resim_t dugme;
+    kompozitor_sprite_t* deneme;   /* sk_ciz ön denemesi için liste (PSRAM) */
+} s_sk;
+#define SK_DENEME_N 16
+static uint32_t s_sk_son_imza = 0;
+
+static void* sk_ayir(size_t boy)
+{
+    if (s_sk.hata) return NULL;
+    if (s_sk.bayt + boy > NAR_SECICI_KOMP_BUTCE ||
+        heap_caps_get_free_size(MALLOC_CAP_SPIRAM) < boy + NAR_SECICI_KOMP_PSRAM_PAY) {
+        ESP_LOGW(TAG, "[perf] secici kompozitor: bellek yetmedi (ayrilan %u B, PSRAM bos %u B), LVGL yolu",
+                 (unsigned)s_sk.bayt, (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+        s_sk.hata = true;
+        return NULL;
+    }
+    void* p = heap_caps_aligned_alloc(4, boy, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!p) { s_sk.hata = true; return NULL; }
+    s_sk.bayt += boy;
+    return p;
+}
+
+static void sk_durdur(void)
+{
+    if (s_sk_on) kompozitor_durdur();   /* uçuştaki kare biter, sk_bitti s_sk_on'u indirir */
+    s_sk_on = false;
+}
+
+static void sk_serbest(void)
+{
+    sk_durdur();                        /* görüntüler gönderimde okunuyor olabilir: önce sahne biter */
+    auto bos = [](void* p) { if (p) heap_caps_free(p); };
+    for (int k = 0; k < 2; k++) {
+        bos(s_sk.kenar_al[k]); bos(s_sk.kenar_sp[k][0]); bos(s_sk.kenar_sp[k][1]); bos(s_sk.yeni[k]);
+    }
+    for (int i = 0; i < s_sk.baslik_n; i++) { bos(s_sk.baslik[i].px); bos(s_sk.baslik[i].sp); }
+    bos(s_sk.dugme.px); bos(s_sk.dugme.sp);
+    bos(s_sk.deneme);
+    memset(&s_sk, 0, sizeof(s_sk));
+}
+
+/* Kenarlık kapsaması: lv_draw_sw_border'ın (draw_border_complex) kullandığı iki yarıçap maskesinin aynısı. */
+static bool sk_kenar_uret(int k, int32_t w)
+{
+    const int32_t h = SNAP_H;
+    s_sk.kenar_w[k]     = (uint16_t)w;
+    s_sk.kenar_al[k]    = (uint8_t*)sk_ayir((size_t)w * h);
+    s_sk.kenar_sp[k][0] = (uint16_t*)sk_ayir((size_t)h * 4);
+    s_sk.kenar_sp[k][1] = (uint16_t*)sk_ayir((size_t)h * 4);
+    if (!s_sk.kenar_al[k] || !s_sk.kenar_sp[k][0] || !s_sk.kenar_sp[k][1]) return false;
+    int32_t rout = (int32_t)roundf(CORNER_R * SEL_CARD_SCALE);
+    if (rout > LV_MIN(w, h) >> 1) rout = LV_MIN(w, h) >> 1;
+    int32_t rin = rout - SK_KENAR_W;
+    if (rin < 0) rin = 0;
+    lv_area_t dis = {0, 0, w - 1, h - 1};
+    lv_area_t ic  = {SK_KENAR_W, SK_KENAR_W, w - 1 - SK_KENAR_W, h - 1 - SK_KENAR_W};
+    lv_draw_sw_mask_radius_param_t p_ic, p_dis;
+    lv_draw_sw_mask_radius_init(&p_ic, &ic, rin, true);
+    lv_draw_sw_mask_radius_init(&p_dis, &dis, rout, false);
+    void* ml[3] = { &p_ic, &p_dis, NULL };
+    const int32_t yari = w / 2;
+    for (int32_t y = 0; y < h; y++) {
+        uint8_t* r = s_sk.kenar_al[k] + (size_t)y * w;
+        memset(r, 0xff, (size_t)w);
+        if (lv_draw_sw_mask_apply(ml, r, 0, y, w) == LV_DRAW_SW_MASK_RES_TRANSP) memset(r, 0, (size_t)w);
+        for (int yr = 0; yr < 2; yr++) {
+            const int32_t a = yr ? yari : 0, b = yr ? w : yari;
+            int32_t x0 = b, x1 = a;
+            for (int32_t x = a; x < b; x++) if (r[x]) { if (x < x0) x0 = x; x1 = x + 1; }
+            if (x1 <= x0) x0 = x1 = a;
+            s_sk.kenar_sp[k][yr][2 * y] = (uint16_t)x0; s_sk.kenar_sp[k][yr][2 * y + 1] = (uint16_t)x1;
+        }
+    }
+    lv_draw_sw_mask_free_param(&p_ic);
+    lv_draw_sw_mask_free_param(&p_dis);
+    return true;
+}
+
+/* "New" kartı görüntüsü: draw_selector_side_thumb (cerceve: 1. adım kenarlığı) / face_draw_cb ile aynı çizim. */
+static uint16_t* sk_yeni_uret(int32_t w, bool cerceve)
+{
+    const int32_t h = SNAP_H;
+    uint16_t* px = (uint16_t*)sk_ayir((size_t)w * h * 2);
+    if (!px) return NULL;
+    lv_draw_buf_t db;
+    if (nar_draw_buf_init(&db, (uint32_t)w, (uint32_t)h, LV_COLOR_FORMAT_RGB565, (uint32_t)w * 2, px,
+                         (uint32_t)(w * h * 2)) != LV_RESULT_OK) return NULL;
+    lv_obj_t* canvas = lv_canvas_create(lv_obj_get_screen(s_face));
+    lv_canvas_set_draw_buf(canvas, &db);
+    lv_obj_set_pos(canvas, -(w + 200), -(h + 200));
+    lv_layer_t layer;
+    lv_canvas_init_layer(canvas, &layer);
+    lv_area_t tam = {0, 0, w - 1, h - 1};
+    {
+        lv_draw_rect_dsc_t clr;
+        lv_draw_rect_dsc_init(&clr);
+        clr.bg_color = lv_color_black();
+        clr.bg_opa   = LV_OPA_COVER;
+        clr.radius   = 0;
+        lv_draw_rect(&layer, &clr, &tam);
+    }
+    if (cerceve) {
+        lv_draw_rect_dsc_t bg;
+        lv_draw_rect_dsc_init(&bg);
+        bg.bg_opa       = LV_OPA_TRANSP;
+        bg.radius       = (int32_t)roundf(CORNER_R * SEL_CARD_SCALE);
+        bg.border_color = lv_color_make(0x55, 0x55, 0x60);
+        bg.border_width = 2;
+        bg.border_opa   = LV_OPA_COVER;
+        lv_draw_rect(&layer, &bg, &tam);
+    }
+    draw_new_thumb(&layer, 0, 0, w, h, SEL_CARD_SCALE);
+    lv_canvas_finish_layer(canvas, &layer);
+    lv_obj_delete(canvas);
+    return px;
+}
+
+/* Nesnenin (başlık / düğme) RGB565 anlık görüntüsü, siyah zemine; satır başına siyah olmayan aralık. */
+static bool sk_resim_uret(lv_obj_t* obj, sk_resim_t* r)
+{
+    lv_obj_update_layout(obj);
+    const int32_t ext = lv_obj_get_ext_draw_size(obj);
+    lv_area_t a;
+    lv_obj_get_coords(obj, &a);
+    const int32_t w = lv_area_get_width(&a) + 2 * ext, h = lv_area_get_height(&a) + 2 * ext;
+    if (w <= 0 || h <= 0 || w > SCR_W + 64 || h > 200) return false;
+    r->px = (uint16_t*)sk_ayir((size_t)w * h * 2);
+    r->sp = (uint16_t*)sk_ayir((size_t)h * 4);
+    if (!r->px || !r->sp) return false;
+    lv_draw_buf_t db;
+    if (nar_draw_buf_init(&db, (uint32_t)w, (uint32_t)h, LV_COLOR_FORMAT_RGB565, (uint32_t)w * 2, r->px,
+                         (uint32_t)(w * h * 2)) != LV_RESULT_OK) return false;
+    if (lv_snapshot_take_to_draw_buf(obj, LV_COLOR_FORMAT_RGB565, &db) != LV_RESULT_OK) return false;
+    if ((int32_t)db.header.w != w || (int32_t)db.header.h != h || db.header.stride != (uint32_t)w * 2) return false;
+    for (int32_t y = 0; y < h; y++) {
+        const uint16_t* s = r->px + (size_t)y * w;
+        int32_t x0 = w, x1 = 0;
+        for (int32_t x = 0; x < w; x++) if (s[x]) { if (x < x0) x0 = x; x1 = x + 1; }
+        if (x1 <= x0) x0 = x1 = 0;
+        r->sp[2 * y] = (uint16_t)x0; r->sp[2 * y + 1] = (uint16_t)x1;
+    }
+    r->w = (uint16_t)w; r->h = (uint16_t)h; r->ext = (int16_t)ext; r->nw = (int16_t)lv_area_get_width(&a);
+    return true;
+}
+
+static const sk_resim_t* sk_baslik(const char* ad)
+{
+    for (int i = 0; i < s_sk.baslik_n; i++) if (strcmp(s_sk.baslik[i].ad, ad) == 0) return &s_sk.baslik[i];
+    return NULL;
+}
+
+/* enter_selector'dan (görüntüler hazırlandıktan, poz uygulandıktan sonra). Ekran açıkken, seçici açılışında bir kez. */
+static void sk_hazirla(void)
+{
+    if (s_sk.hazir || !s_face || !s_selector_title || !s_selector_edit_btn || !s_selector_edit_label) return;
+    sk_serbest();
+    const int64_t t0 = esp_timer_get_time();
+    lv_display_t* disp = lv_obj_get_display(s_face);
+    const bool inv = lv_display_is_invalidation_enabled(disp);
+    lv_display_enable_invalidation(disp, false);              /* geçici metin / görünürlük ekranda iz bırakmasın */
+
+    lv_area_t ka; float t;
+    sec_yan_kart(0.0f, &ka, &t);
+    const int32_t yan_w = lv_area_get_width(&ka);
+    sec_orta_kart(0, &ka);
+    const int32_t orta_w = lv_area_get_width(&ka);
+    s_sk.deneme = (kompozitor_sprite_t*)sk_ayir(SK_DENEME_N * sizeof(kompozitor_sprite_t));
+    bool ok = s_sk.deneme && sk_kenar_uret(0, yan_w) && sk_kenar_uret(1, orta_w);
+#if NAR_SECICI_KOMP_YENI
+    if (ok) {
+        s_sk.yeni[0] = sk_yeni_uret(yan_w, true);   s_sk.yeni_w[0] = (uint16_t)yan_w;
+        s_sk.yeni[1] = sk_yeni_uret(orta_w, false); s_sk.yeni_w[1] = (uint16_t)orta_w;
+        ok = s_sk.yeni[0] && s_sk.yeni[1];
+    }
+#endif
+    /* özel kadran küçük resimleri (LVGL yolu ilk çizimde üretiyordu) */
+    for (int i = FACE_BUILTIN_COUNT; ok && i < face_new_idx(); i++) {
+        const int slot = custom_slot_for_face(i);
+        if (slot < 0 || slot >= FACE_UPLOAD_MAX_SLOTS || s_custom_thumb_raw[slot]) continue;
+        const face_upload_slot_t* u = face_upload_get_slot(slot);
+        if (u && u->buf && u->valid) ensure_custom_thumb(slot, (const uint16_t*)u->buf);
+    }
+    /* başlıklar: her farklı ad bir kez */
+    for (int i = 0; ok && i < carousel_size(); i++) {
+        const char* ad = selector_face_name(i);
+        if (sk_baslik(ad)) continue;
+        if (s_sk.baslik_n >= SK_BASLIK_N) { ok = false; break; }
+        sk_resim_t* r = &s_sk.baslik[s_sk.baslik_n++];
+        r->ad = ad;
+        lv_label_set_text(s_selector_title, ad);
+        ok = sk_resim_uret(s_selector_title, r);
+    }
+    /* Edit düğmesi ("Edit"; orta kart New iken gizli olabilir: anlık görüntü için geçici görünür) */
+    if (ok) {
+        label_set_text_if_changed_(s_selector_edit_label, "Edit");
+        const bool gizli = lv_obj_has_flag(s_selector_edit_btn, LV_OBJ_FLAG_HIDDEN);
+        if (gizli) lv_obj_clear_flag(s_selector_edit_btn, LV_OBJ_FLAG_HIDDEN);
+        ok = sk_resim_uret(s_selector_edit_btn, &s_sk.dugme);
+        if (gizli) lv_obj_add_flag(s_selector_edit_btn, LV_OBJ_FLAG_HIDDEN);
+    }
+    lv_label_set_text(s_selector_title, selector_face_name((int)s_face_index));
+    update_selector_ui();                                     /* nesneler gerçek duruma */
+    lv_display_enable_invalidation(disp, inv);
+
+    ok = ok && !s_sk.hata;
+    const size_t bayt = s_sk.bayt;
+    if (!ok) { sk_serbest(); s_sk.hata = true; }
+    s_sk.hazir = ok;
+    ESP_LOGI(TAG, "[perf] secici kompozitor: %s %u B PSRAM, %u baslik, %lu ms (PSRAM bos %u B)",
+             ok ? "hazir" : "KAPALI (LVGL yolu)", (unsigned)bayt, (unsigned)s_sk.baslik_n,
+             (unsigned long)((esp_timer_get_time() - t0) / 1000), (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+}
+
+/* Ekranda sahnede olmayan görünür nesne yok: ekranın s_face dışındaki çocukları ve s_face'in başlık / düğme dışındaki
+ * çocukları gizli (kadran katmanları, CC perdesi, seçici yer tutucuları). */
+static bool sk_nesneler_uygun(void)
+{
+    if (!s_face || lv_obj_has_flag(s_face, LV_OBJ_FLAG_HIDDEN)) return false;
+    if (lv_obj_get_style_opa(s_face, LV_PART_MAIN) != LV_OPA_COVER) return false;
+    lv_obj_t* scr = lv_obj_get_screen(s_face);
+    uint32_t n = lv_obj_get_child_count(scr);
+    for (uint32_t i = 0; i < n; i++) {
+        lv_obj_t* c = lv_obj_get_child(scr, (int32_t)i);
+        if (c != s_face && !lv_obj_has_flag(c, LV_OBJ_FLAG_HIDDEN)) return false;
+    }
+    n = lv_obj_get_child_count(s_face);
+    for (uint32_t i = 0; i < n; i++) {
+        lv_obj_t* c = lv_obj_get_child(s_face, (int32_t)i);
+        if (c == s_selector_title || c == s_selector_edit_btn) continue;
+        if (!lv_obj_has_flag(c, LV_OBJ_FLAG_HIDDEN)) return false;
+    }
+    return true;
+}
+
+/* Sahne bu anki durumu birebir verebilir mi (silme göstergesi / Cancel yok, görüntüler hazır). */
+static bool sk_anlik_uygun(void)
+{
+    if (!s_sk.hazir || s_face_mode != MODE_SELECTOR) return false;
+    if (s_sel_delete_mode || s_sel_delete_reveal != 0.0f) return false;   /* kaldırma payı 1 px'ten de çizilir */
+    return sk_nesneler_uygun();
+}
+
+/* Kart görüntüsü + kenarlık (iki yarı): LVGL yolunun "görüntü (opa) + kenarlık (opa)" sırası. */
+static bool sk_kart_ekle(kompozitor_sprite_t* L, int* n, int azami, int face, bool yan, const lv_area_t* kart,
+                         float t, bool karis)
+{
+    const uint16_t* px = NULL;
+    uint16_t w = 0;
+    if (face == face_new_idx()) {
+#if NAR_SECICI_KOMP_YENI
+        px = s_sk.yeni[yan ? 0 : 1]; w = s_sk.yeni_w[yan ? 0 : 1];
+#endif
+    } else if (face_is_custom(face)) {
+        const int rel = custom_rel_for_face(face), slot = custom_slot_for_face(face);
+        if (rel < 0 || slot < 0 || slot >= FACE_UPLOAD_MAX_SLOTS || !s_custom_thumb_raw[slot]) return false;
+        px = (const uint16_t*)s_custom_thumb_raw[slot]; w = s_custom_thumb_obj[slot].header.w;
+        if (s_custom_thumb_obj[slot].header.h != SNAP_H) return false;
+    } else if (face >= 0 && face < (int)FACE_SNAP_CAP && s_snap_valid[face] && s_snap_raw_ptr[face]) {
+        if (s_snap_buf_obj[face].header.stride != (uint32_t)SNAP_W * 2) return false;
+        px = (const uint16_t*)s_snap_raw_ptr[face]; w = SNAP_W;
+    }
+    if (!px || *n + 3 > azami) return false;
+    kompozitor_sprite_t* o = &L[(*n)++];
+    *o = kompozitor_sprite_t{};
+    o->px = px; o->w = w; o->h = SNAP_H;
+    o->x = (int16_t)kart->x1; o->y = (int16_t)kart->y1;
+    o->kip = karis ? KOMP_SPR_LVKARISIM : KOMP_SPR_LVKARART; o->opa = sec_kart_opa(t);
+    const int k = yan ? 0 : 1;
+    for (int yr = 0; yr < 2; yr++) {
+        o = &L[(*n)++];
+        *o = kompozitor_sprite_t{};
+        o->al = s_sk.kenar_al[k]; o->sp = s_sk.kenar_sp[k][yr];
+        o->w = s_sk.kenar_w[k]; o->h = SNAP_H;
+        o->x = (int16_t)kart->x1; o->y = (int16_t)kart->y1;
+        o->kip = KOMP_SPR_ALFA; o->opa = sec_cerceve_opa(t);
+        o->renk = lv_color_to_u16(lv_color_make(0x60, 0x60, 0x70));
+        o->yaricap = (uint16_t)roundf(CORNER_R * SEL_CARD_SCALE);
+    }
+    return true;
+}
+
+static bool sk_resim_ekle(kompozitor_sprite_t* L, int* n, int azami, const sk_resim_t* r, int32_t x, int32_t y)
+{
+    if (!r || !r->px || *n >= azami) return false;
+    kompozitor_sprite_t* o = &L[(*n)++];
+    *o = kompozitor_sprite_t{};
+    o->px = r->px; o->sp = r->sp; o->w = r->w; o->h = r->h;
+    o->x = (int16_t)(x - r->ext); o->y = (int16_t)(y - r->ext);
+    o->opa = LV_OPA_COVER;
+    return true;
+}
+
+/* Kompozitör karesi (UI görevi): LVGL nesnelerine yazmaz; face_draw_cb (seçici dalı) + başlık + düğme sırası. */
+static int sk_kare(void* ctx, kompozitor_sprite_t* L, int azami, lv_area_t* kirp)
+{
+    (void)ctx;
+    if (!sk_anlik_uygun()) return -1;
+    sec_poz_t pz;
+    const float vpos = wrap_face_pos_(s_sel_visual_pos);
+    sec_poz_hesapla(vpos, vpos, &pz);
+    const int32_t x_off = (int32_t)roundf(pz.x_off);
+    *kirp = {0, 0, SCR_W - 1, SCR_H - 1};
+    int n = 0;
+    lv_area_t ka, oa, x; float t;
+    sec_orta_kart(x_off, &oa);
+    /* Orta kart bir yan kartın üstüne biniyorsa (|merkez - vpos| ≥ 0,05: "yan" kartlardan biri ortadaki kartın
+     * kendisidir ve LVGL onu da 1 px aşağıda çizer) orta görüntü altındakiyle karışır (LVGL'de olduğu gibi). */
+    bool karis = false;
+    /* yan kartlar (önce sol, sonra sağ), sonra orta */
+    if (pz.sol >= 0 && sec_yan_kart(pz.sol_d, &ka, &t)) {
+        if (!sk_kart_ekle(L, &n, azami, pz.sol, true, &ka, t, false)) return -1;
+        karis = karis || lv_area_intersect(&x, &ka, &oa);
+    }
+    if (pz.sag >= 0 && sec_yan_kart(pz.sag_d, &ka, &t)) {
+        if (!sk_kart_ekle(L, &n, azami, pz.sag, true, &ka, t, false)) return -1;
+        karis = karis || lv_area_intersect(&x, &ka, &oa);
+    }
+    if (!sk_kart_ekle(L, &n, azami, pz.merkez, false, &oa, clampf_(fabsf(pz.x_off) / SEL_CARD_SPACING, 0.0f, 1.0f),
+                      karis))
+        return -1;
+    /* başlık + Edit düğmesi (s_face'in son çocukları: kartların üstünde) */
+    int32_t title_y, btn_x, btn_y, btn_w, btn_h;
+    sec_ui_geo(x_off, &title_y, &btn_x, &btn_y, &btn_w, &btn_h);
+    const sk_resim_t* b = sk_baslik(selector_face_name(pz.merkez));
+    if (!b || !sk_resim_ekle(L, &n, azami, b, (SCR_W - b->nw) / 2 + x_off, title_y)) return -1;
+    if (pz.merkez != face_new_idx() && !sk_resim_ekle(L, &n, azami, &s_sk.dugme, btn_x, btn_y)) return -1;
+    return n;
+}
+
+/* Hareket sürüyor mu: parmak basılı / bırakma bekleniyor / poz (piksel düzeyinde) değişti. */
+static bool sk_suruyor(void* ctx)
+{
+    (void)ctx;
+    if (s_face_mode != MODE_SELECTOR) return false;
+    const uint32_t imza = selector_pose_sig_();
+    const bool degisti = imza != s_sk_son_imza;
+    s_sk_son_imza = imza;
+    return s_sel_down || s_sel_release_pending || degisti;
+}
+
+/* Sahne bitti: LVGL çizimi açılmadan önce nesneler ve kareye sabitlenen değerler gerçek duruma. */
+static void sk_bitti(void* ctx)
+{
+    (void)ctx;
+    s_sk_on = false;
+    if (s_face && s_face_mode == MODE_SELECTOR) { selector_apply_pose(); freeze_frame(); }
+}
+
+/* Seçici karesi çizilecek: kompozitördeyse (ya da şimdi başlatılabildiyse) true → LVGL geçersiz kılınmaz. */
+static bool sk_ciz(void)
+{
+    if (s_sk_on) return true;
+    if (!s_sk.hazir || kompozitor_aktif()) return false;
+    const bool hareket = (s_sel_down && s_sel_dragged) || s_sel_release_pending ||
+                         (s_sel_snap_active && fabsf(s_sel_snap_target - s_sel_visual_pos) > 0.01f);
+    if (!hareket || !sk_anlik_uygun()) return false;
+    /* ön deneme: bu pozda bütün görüntüler var mı (yoksa başlatıp ilk karede bırakma döngüsüne girilmez) */
+    lv_area_t k;
+    if (sk_kare(NULL, s_sk.deneme, SK_DENEME_N, &k) < 0) return false;
+    kompozitor_sahne_t sh = {};
+    sh.kaydirma = NULL;
+    sh.ust      = 0;
+    sh.kare     = sk_kare;
+    sh.bitti    = sk_bitti;
+    sh.suruyor  = sk_suruyor;
+    sh.ekran    = lv_obj_get_screen(s_face);
+    sh.tur      = KOMP_SAHNE_SECICI;
+    s_sk_son_imza = 0;
+    s_sk_on = kompozitor_sahne_baslat(&sh);
+    return s_sk_on;
+}
+#endif /* SK */
 
 // ─── Timer ────────────────────────────────────────────────────────────────────
 static void anim_timer_cb(lv_timer_t*)
@@ -4065,8 +4318,16 @@ static void anim_timer_cb(lv_timer_t*)
         }
 
         selector_apply_pose();
-        need_invalidate = true;
+        /* 2026-12-07 (seçici hızı): yalnız görüntü değiştiyse çiz. Eskiden koşulsuz tam ekran geçersiz kılma vardı:
+         * hareketsiz seçicide de 16 ms'de bir kare istendi; kare 71-150 ms sürdüğü için LVGL görevi hiç boşa
+         * çıkmıyordu (ana döngü takılması). Kayma/oturma animasyonu sürerken x_off her tick değişir → aynen çizilir. */
+        need_invalidate = (selector_pose_sig_() != s_frame_sig);
+#if SK
+        /* 2026-12-07: kayma / yaylanma kompozitörde (sk_ciz): LVGL geçersiz kılınmaz, kompozitör o anki pozu çizer */
+        if (need_invalidate && s_face) { freeze_frame(); if (!sk_ciz()) lv_obj_invalidate(s_face); }
+#else
         if (need_invalidate && s_face) { freeze_frame(); lv_obj_invalidate(s_face); }
+#endif
         return;
     }
 
@@ -4091,7 +4352,35 @@ static void anim_timer_cb(lv_timer_t*)
         need_invalidate = true;
     }
     if (s_face_index == FACE_ANALOG) {
-        need_invalidate = true;
+        /* ibre açıları: saniye akıcı, akrep/yelkovan 10 sn adımlı */
+        double now_f  = (double)(tv.tv_sec % 86400) + (double)tv.tv_usec / 1000000.0;
+        double s_flow = fmod(now_f, 60.0);
+        long   step   = (long)(tv.tv_sec / 10);
+        double s_q    = (double)((ti.tm_sec / 10) * 10);
+        double m_flow = (double)ti.tm_min + s_q / 60.0;
+        double h_flow = (double)(ti.tm_hour % 12) + m_flow / 60.0;
+        s_fa_sec  = (float)(s_flow / 60.0 * (2.0 * M_PI));
+        s_fa_min  = (float)(m_flow / 60.0 * (2.0 * M_PI));
+        s_fa_hour = (float)(h_flow / 12.0 * (2.0 * M_PI));
+        s_fa_valid = true;
+
+        const bool steady = g_wf_partial && (s_face_mode == MODE_NORMAL) && s_base_valid &&
+                            s_draw_scale == 1.0f && s_draw_x_off == 0.0f && s_draw_y_off == 0.0f;
+        lv_area_t nb;
+        sec_hand_bbox_(s_fa_sec, SCR_W / 2 + 2, SCR_H / 2 + CENTER_Y_ADJ, &nb);
+        if (!steady || need_invalidate || step != s_fa_step || !s_hand_bbox_valid) {
+            need_invalidate = true;                       /* tam kadran */
+            s_fa_step = step;
+        } else if (s_face) {
+            lv_area_t u;
+            u.x1 = LV_MIN(nb.x1, s_hand_bbox.x1); u.y1 = LV_MIN(nb.y1, s_hand_bbox.y1);
+            u.x2 = LV_MAX(nb.x2, s_hand_bbox.x2); u.y2 = LV_MAX(nb.y2, s_hand_bbox.y2);
+            freeze_frame();
+            lv_obj_invalidate_area(s_face, &u);           /* yalnız saniye ibresinin eski + yeni yeri */
+        }
+        s_hand_bbox = nb; s_hand_bbox_valid = steady;
+    } else {
+        s_fa_valid = false; s_hand_bbox_valid = false;
     }
     if (need_invalidate && s_face) { freeze_frame(); lv_obj_invalidate(s_face); }
 }
@@ -4100,6 +4389,7 @@ static void anim_timer_cb(lv_timer_t*)
 static void on_start(lv_obj_t* screen)
 {
     ESP_LOGI(TAG, "Analog WatchFace starting");
+    face_pref_load();
     /* Session 13: BOOT'ta gecikmeli galeri senkronu.
      * refresh_custom_faces_from_gallery() ilk çağrıda depolama dosya sistemini
      * mount edip yüklü kadran dosyalarını okuyor — ölçüm: 467 ms, ve bu süre
@@ -4319,18 +4609,20 @@ static void on_start(lv_obj_t* screen)
      * çalışmaya devam ediyordu. Düzeltme: ayrı pointer `s_minute_timer`. */
     s_minute_timer = lv_timer_create([](lv_timer_t *) {
         if (!s_face) return;
+        /* 2026-12-07 (seçici hızı): seçicide önizlemeler sabit (10:09:30 / anlık görüntü); 500 ms'lik tam ekran
+         * geçersiz kılma seçiciyi hareketsizken de çizdiriyordu. */
+        if (s_face_mode == MODE_SELECTOR) return;
+        if (s_face_mode == MODE_NORMAL) face_pref_save_if_changed();
         /* Digital ve io_control face'de minute change-based gating */
         if (s_face_mode == MODE_NORMAL &&
-            (s_face_index == FACE_DIGITAL || s_face_index == FACE_IO_CONTROL)) {
+            (s_face_index == FACE_DIGITAL || face_is_mod(s_face_index))) {
             static int last_min = -1;
             time_t now; time(&now);
             struct tm ti; localtime_r(&now, &ti);
             if (ti.tm_min == last_min) return;   /* same minute, skip */
             last_min = ti.tm_min;
             /* v1.2.1: io_control için label update (saat + tarih) */
-            if (s_face_index == FACE_IO_CONTROL) {
-                update_io_control_labels(&ti);
-            }
+            /* Modular ailesi kendi zamanlayıcısıyla tazelenir (face_modular.cpp tick_cb) */
         }
         freeze_frame();
         lv_obj_invalidate(s_face);
@@ -4415,8 +4707,6 @@ static void on_start(lv_obj_t* screen)
         lv_obj_add_flag(s_digital_layer, LV_OBJ_FLAG_HIDDEN);
     }
 
-    init_logo_metrics();
-
     enable_event_bubble_recursive(s_face);
 
     lv_obj_add_event_cb(s_face, face_event_cb, LV_EVENT_LONG_PRESSED, NULL);
@@ -4487,10 +4777,23 @@ static void on_start(lv_obj_t* screen)
     app_manager_enable_gestures(screen);
 
     s_timer = lv_timer_create(anim_timer_cb, 30, NULL);
-    // Pre-render static analog base (bg + ticks + logo) — frees per-frame render cost
+    /* 2026-12-08: seçicinin kadran görüntüleri önceden, kadranda kimse dokunmuyorken (≥ 2 sn) birer birer hazırlanır;
+     * ilk açılışta da kadranlar anında dolu görünür */
+    lv_timer_create([](lv_timer_t*) {
+        if (s_face_mode != MODE_NORMAL || lv_display_get_inactive_time(NULL) < 2000) return;
+        if (power_service_get_state() == POWER_STATE_DISPLAY_OFF) return;
+        const int n = FACE_BUILTIN_COUNT + s_custom_face_count;
+        if (heap_caps_get_free_size(MALLOC_CAP_SPIRAM) < 1024u * 1024u) return;   /* cam payı */
+        for (int fi = 0; fi < n && fi < (int)FACE_SNAP_CAP; fi++)
+            if (!s_snap_valid[fi] && snap_uzaklik(fi) <= SNAP_KALICI_UZAK) { build_face_snapshot((face_index_t)fi); return; }
+    }, 400, NULL);
+    // Pre-render static analog base (bg + ticks) — frees per-frame render cost
     build_analog_base();
     /* v1.2.1: io_control face widget'ları */
     build_io_control_layer();
+    /* 2026-12-06: kayıtlı kadran (face_pref_load) Modular ailesindense katmanı görünür yapılmıyordu → açılışta siyah
+     * ekran. Katman görünürlüğü ve çeşidi yüklenen indekse göre uygulanır (normal kipte set_face_index). */
+    set_face_index(s_face_index);
     freeze_frame(); lv_obj_invalidate(s_face);
 }
 
@@ -4500,8 +4803,18 @@ static void on_resume(void)
     if (s_face_mode == MODE_SELECTOR) selector_apply_pose();
     if (s_face) { freeze_frame(); lv_obj_invalidate(s_face); }
     if (s_timer) lv_timer_resume(s_timer);
+    /* 2026-12-07 (akıcılık): kadran arka plandayken duran zamanlayıcılar geri açılır */
+    if (s_minute_timer) lv_timer_resume(s_minute_timer);
+    face_modular_resume();
 }
-static void on_pause(void)  { if (s_timer) lv_timer_pause(s_timer);  }
+static void on_pause(void)
+{
+    if (s_timer) lv_timer_pause(s_timer);
+    /* 2026-12-07 (akıcılık): başka uygulama öndeyken kadranın 500 ms dakika zamanlayıcısı ve Modular'ın 250 ms
+     * tick'i boşuna çalışıyordu (görünmeyen ekranı geçersiz kılıp önbellek çizimi tetikleyebiliyordu). */
+    if (s_minute_timer) lv_timer_pause(s_minute_timer);
+    face_modular_pause();
+}
 
 static void on_stop(void)
 {
@@ -4511,6 +4824,9 @@ static void on_stop(void)
     /* v1.4.55: s_cc_swipe_zone kaldırıldı (audit orta #5a) */
     s_cc_drag_active = false;
     s_cc_drag_suppress_until_us = 0;
+#if SK
+    sk_serbest();   /* 2026-12-07: görüntüler bırakılmadan önce kompozitör sahnesi biter */
+#endif
     free_face_snapshots();
     for (int i = 0; i < FACE_UPLOAD_MAX_SLOTS; i++) {
         if (s_custom_thumb_raw[i]) {
@@ -4524,7 +4840,6 @@ static void on_stop(void)
     if (s_minute_timer) { lv_timer_delete(s_minute_timer); s_minute_timer = NULL; }   /* v1.2.2 */
     s_face = NULL;
     s_digital_layer = NULL;
-    s_logo_metrics_ready = false;
     s_digital_top = NULL;
     s_digital_bottom = NULL;
     s_digital_hour_tens_top = NULL;
@@ -4537,6 +4852,7 @@ static void on_stop(void)
     s_digital_min_ones_bot = NULL;
     /* v1.2.1: io_control face cleanup (screen ile silinir, sadece pointer NULL) */
     s_io_layer = NULL;
+    face_modular_forget();
     s_io_time_label = NULL;
     s_io_date_label = NULL;
     s_io_toggle_outer[0] = NULL;  s_io_toggle_outer[1] = NULL;
@@ -4628,3 +4944,18 @@ static const app_interface_t s_iface = {
 };
 
 const app_interface_t* watchface_app_get_interface(void) { return &s_iface; }
+
+/* 2026-12-07 (UI profilleyici): kare süresi kadran başına ayrılsın diye etkin kadranın adı; seçici açıkken "Selector".
+ * Dönen işaretçi sabit dizgedir (profilleyici anahtar olarak işaretçiyi karşılaştırır). */
+const char* watchface_app_prof_face(void)
+{
+    if (s_face_mode == MODE_SELECTOR) return "Selector";
+    return selector_face_name((int)s_face_index);
+}
+
+/* 2026-12-06 geliştirme: "kadran <n>" komutu (kadran tasarımını ekran görüntüsüyle doğrulamak için) */
+extern "C" void watchface_debug_select(int idx)
+{
+    if (!s_face) return;
+    set_face_index((face_index_t)idx);
+}

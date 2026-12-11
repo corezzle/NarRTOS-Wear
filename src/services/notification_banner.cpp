@@ -15,14 +15,30 @@
  *
  * Banner sadece yeni gelen (ADDED) bildirimlerde gösterilir. MODIFIED ve
  * REMOVED için banner çıkarılmaz (zaten Notifications app'inde güncellenir).
+ *
+ * 2026-12-07 Apple bildirim aç/kapa mantığı (kaynaklar notif_prefs.cpp başında):
+ *   bant / kısa görünüm, ekranı açma ve titreşim kararı notif_prefs_delivery() — uygulama ayarı (Allow / Center /
+ *   Off), Sessiz Mod (titreşim yok), Rahatsız Etmeyin (bant, uyandırma, titreşim yok), Gizlilik (yalnız uygulama adı +
+ *   "Notification"; dokununca ayrıntı), Tam Bildirim İçin Dokun (kapalıysa kısa görünümden birkaç sn sonra uzun
+ *   görünüm). Bastırılan bildirim Bildirim Merkezi'ne okunmamış girer, ekranı UYANDIRMAZ (UI tekmesi de atılmaz,
+ *   notification_banner_should_kick) → pil.
  */
 
+#include "notif_visual.h"
 #include "notification_banner.h"
 #include "notification_store.h"
 #include "power_service.h"
+#include "notif_center.h"
+#include "control_center.h"
+#include "notif_prefs.h"
+#include "kompozitor.h"
+#include "perde_yay.h"
+#include <driver/gpio.h>
+#include <esp_timer.h>
 #include "../core/app_manager.h"
 #include "../core/os_config.h"
 #include <lvgl.h>
+#include <esp_attr.h>
 #include <esp_log.h>
 #include <string.h>
 
@@ -32,9 +48,20 @@ LV_FONT_DECLARE(notif_font_20);
 
 static const char* TAG = "NotifBnr";
 
-#define BANNER_HEIGHT      130
+#define BANNER_HEIGHT      140
+#define SHORT_LOOK_MS     2500   /* yalnız "Tap to Show Full Notification" kapalıyken: kısa görünüm → uzun görünüm */
+#define SHORT_LOOK_HOLD_MS 8000  /* kısa görünüm en çok bu kadar; ekran daha önce kapanırsa o an kapanır */
 #define BANNER_AUTO_MS    5000
-#define BANNER_ANIM_MS     220
+#define BANNER_ANIM_MS     220   /* 2026-12-07: kullanılmıyor — giriş yaylı (perde_yay.h, ~380 ms, hafif aşma) */
+#define BANNER_EXIT_MS     250   /* 2026-12-07 (watchOS): kendiliğinden / yukarı itilince yukarı kayarak çıkış */
+#ifdef DISP_CORNER_R
+#define BANNER_TEXT_W      246
+#else
+#define BANNER_TEXT_W      260
+#endif
+
+#define NOTIF_HAPTIC_PIN    18    /* titreşim motoru GPIO18 / Q1 (NAR şeması) */
+#define NOTIF_HAPTIC_MS     90    /* Apple "notification" dokunuşu: tek kısa darbe (süre ölçülecek / kulakla ayarlanacak) */
 
 static lv_obj_t*   s_banner       = NULL;
 static lv_timer_t* s_dismiss_tmr  = NULL;
@@ -104,25 +131,107 @@ static void resolve_visual(const notification_entry_t* e,
     }
 }
 
+/* ─── Titreşim (2026-12-07) ────────────────────────────────────────────────────
+ * Kapatma esp_timer tek atımıyla: LVGL ekran kapalıyken çalışmaz, motor açık kalmasın. Periyodik değil. */
+static esp_timer_handle_t s_hap_tmr = NULL;
+static void haptic_off_cb(void*) { gpio_set_level((gpio_num_t)NOTIF_HAPTIC_PIN, 0); }
+static void notif_haptic(void)
+{
+    if (!s_hap_tmr) {
+        const esp_timer_create_args_t a = { .callback = haptic_off_cb, .arg = NULL, .dispatch_method = ESP_TIMER_TASK,
+                                            .name = "nhap", .skip_unhandled_events = true };
+        if (esp_timer_create(&a, &s_hap_tmr) != ESP_OK) return;
+    }
+    esp_timer_stop(s_hap_tmr);
+    gpio_set_level((gpio_num_t)NOTIF_HAPTIC_PIN, 1);
+    esp_timer_start_once(s_hap_tmr, NOTIF_HAPTIC_MS * 1000);
+}
+
+/* Tam Bildirim İçin Dokun KAPALI: kısa görünümden birkaç sn sonra uzun görünüm (Apple) */
+static lv_timer_t* s_long_tmr = NULL;
+
 /* ─── Banner UI ────────────────────────────────────────────────────────────── */
+
+static bool s_exiting = false;   /* 2026-12-07: çıkış animasyonu sürüyor */
 
 static void banner_remove(void)
 {
+    s_exiting = false;
+    if (s_long_tmr) { lv_timer_delete(s_long_tmr); s_long_tmr = NULL; }
     if (s_dismiss_tmr) {
         lv_timer_delete(s_dismiss_tmr);
         s_dismiss_tmr = NULL;
     }
     if (s_banner) {
-        lv_obj_delete(s_banner);
+        kompozitor_perde_bitir(s_banner);   /* 2026-12-07: hareket kompozitördeyse önce LVGL çizimine dön */
+        /* panel aynası bandı hâlâ içerebilir: hemen ardından açılan perde (ör. bant dokunuşu → Bildirim Merkezi)
+         * arka planı aynadan almasın */
+        if (!lv_obj_has_flag(s_banner, LV_OBJ_FLAG_HIDDEN)) kompozitor_perde_ayna_eskidi();
+        lv_anim_delete(s_banner, NULL);
+        lv_obj_add_flag(s_banner, LV_OBJ_FLAG_HIDDEN);   /* silinene kadar başka kompozitör işini engellemesin */
+        lv_obj_delete_async(s_banner);   /* 2026-12-06: kendi tıklama olayından da çağrılıyor */
         s_banner = NULL;
     }
     s_current_uid = 0;
 }
 
+/* ─── 2026-12-07 hareket (watchOS): yaylı giriş, yukarı kayarak çıkış; çizim kompozitörde (olmazsa LVGL) ─── */
+EXT_RAM_BSS_ATTR static perde_yay_t s_bant_yay;   /* PSRAM: iç RAM eklenmesin */
+
+static void bant_y(void* o, int32_t v) { lv_obj_set_y((lv_obj_t*)o, v); }
+
+static void bant_komp_baslat(void)
+{
+    if (!s_banner) return;
+    kompozitor_perde_t p = {};
+    p.obj     = s_banner;
+    p.yaricap = 40;               /* bandın köşe yarıçapı (aşağıdaki stil ile aynı) */
+    (void)kompozitor_perde_baslat(&p);
+}
+
+static void bant_giris_bitti(lv_anim_t* a)
+{
+    (void)a;
+    kompozitor_perde_bitir(s_banner);
+}
+
+static void bant_cikis_bitti(lv_anim_t* a)
+{
+    (void)a;
+    s_exiting = false;
+    banner_remove();
+}
+
+/* Kısa görünüm (tam ekran) ve ekran kapalıyken animasyonsuz kaldırılır. */
+static void banner_exit(void)
+{
+    if (!s_banner || s_exiting) return;
+    if (s_long_tmr) { lv_timer_delete(s_long_tmr); s_long_tmr = NULL; }
+    if (s_dismiss_tmr) { lv_timer_delete(s_dismiss_tmr); s_dismiss_tmr = NULL; }
+    if (lv_obj_get_height(s_banner) > BANNER_HEIGHT || power_service_get_state() == POWER_STATE_DISPLAY_OFF) {
+        banner_remove();
+        return;
+    }
+    s_exiting = true;
+    lv_obj_remove_flag(s_banner, LV_OBJ_FLAG_CLICKABLE);   /* çıkarken dokunuş uzun görünüm açmasın */
+    lv_anim_delete(s_banner, NULL);
+    bant_komp_baslat();
+    lv_anim_t a;
+    lv_anim_init(&a);
+    lv_anim_set_var(&a, s_banner);
+    lv_anim_set_exec_cb(&a, bant_y);
+    lv_anim_set_values(&a, lv_obj_get_y(s_banner), -BANNER_HEIGHT - 8);
+    lv_anim_set_duration(&a, BANNER_EXIT_MS);
+    lv_anim_set_path_cb(&a, lv_anim_path_ease_in);
+    lv_anim_set_completed_cb(&a, bant_cikis_bitti);
+    lv_anim_start(&a);
+}
+
 static void dismiss_timer_cb(lv_timer_t* t)
 {
     (void)t;
-    banner_remove();
+    s_dismiss_tmr = NULL;   /* repeat 1: LVGL siler */
+    banner_exit();
 }
 
 static void banner_click_cb(lv_event_t* e)
@@ -130,11 +239,27 @@ static void banner_click_cb(lv_event_t* e)
     uint32_t uid = (uint32_t)(uintptr_t)lv_event_get_user_data(e);
     ESP_LOGI(TAG, "tap → open Notifications, uid=%lu", (unsigned long)uid);
     banner_remove();
-    /* Notifications app'i aç. Detail göstermek için app launch sonrası
-     * mesaj zaten store'da, app on_start rebuild_list ile render eder.
-     * Spesifik detail page'e gitmek için app event'i veya global state
-     * lazım — şimdilik liste yeterli (kullanıcı tap'leyebilir). */
+    notification_store_mark_read(uid);
+#if defined(NOTIF_SHEET) && NOTIF_SHEET
+    notif_center_open(uid);          /* 2026-12-05: perde açılır, o bildirimin ayrıntısıyla */
+#else
     app_manager_launch(APP_ID_NOTIFY);
+#endif
+}
+
+static void long_look_cb(lv_timer_t*)
+{
+    s_long_tmr = NULL;   /* repeat 1: LVGL siler */
+    const uint32_t uid = s_current_uid;
+    if (!uid || power_service_get_state() == POWER_STATE_DISPLAY_OFF) return;
+    ESP_LOGI(TAG, "uzun gorunum (dokun-tam kapali) uid=%lu", (unsigned long)uid);
+    banner_remove();
+    notification_store_mark_read(uid);
+#if defined(NOTIF_SHEET) && NOTIF_SHEET
+    notif_center_open(uid);
+#else
+    app_manager_launch(APP_ID_NOTIFY);
+#endif
 }
 
 static void show_banner_for(uint32_t uid)
@@ -148,87 +273,143 @@ static void show_banner_for(uint32_t uid)
         ESP_LOGD(TAG, "skip stub uid=%lu (title empty)", (unsigned long)uid);
         return;
     }
+    /* 2026-12-05: yalnız yeni ve sessiz olmayan bildirim bant açar. Bağlanınca telefonun bildirim
+     * merkezinden gelen eskiler (pre-existing) ve "sessiz teslim" edilenler yalnız listeye girer. */
+    if (!n->alert) return;
+    /* 2026-12-06: gelen arama bant değil tam ekran çağrı ekranında (call_screen.cpp) */
+    if (n->category == NOTIF_CAT_INCOMING_CALL) return;
+    /* 2026-12-07: Apple aç/kapa mantığı — bastırılırsa yalnız Bildirim Merkezi (okunmamış), ekran açılmaz */
+    /* Ekran kapalıyken bastırılan bildirimin kuyruktaki çizim isteği sonraki uyanışta işlenir; o arada ayar değişmiş
+     * olsa bile bayat bildirim için bant / titreşim çıkmaz. */
+    if (n->received_us && esp_timer_get_time() - n->received_us > 60LL * 1000000) return;
+    const np_delivery_t dv = notif_prefs_delivery(n);
+    if (!dv.banner) {
+        ESP_LOGI(TAG, "sessiz teslim uid=%lu app=%s (uygulama=%s, DND=%d)", (unsigned long)uid, n->app_id,
+                 notif_prefs_mode_name(notif_prefs_app_mode(n->app_id)), notif_prefs_dnd_active());
+        return;
+    }
+    if (dv.haptic) notif_haptic();
+    /* Gizlilik: başlık yerine "Notification", metin yok (dokununca ayrıntı) */
+    const char* shown_title = dv.privacy ? "Notification" : n->title;
 
     /* Varsa eski banner'ı değiştir (yeni gelene yer aç) */
     banner_remove();
 
-    /* Layer top → her app üstünde görünür, app switch'i etkilemez */
+    /* 2026-12-06 Apple HIG (notif_visual.h): ekran kapalıyken gelen bildirim tam ekran "kısa görünüm" (yuvarlak büyük
+     * simge + uygulama adı + başlık), birkaç saniye sonra uzun görünüme (ayrıntı) geçer; ekran açıkken (kullanımda)
+     * üstte kompakt bant: yuvarlak simge, uygulama adı + zaman, başlık (Headline), metnin ilk satırı (Body). */
+    notif_vis_t vis; char vname[24]; notif_visual_get(n, &vis, vname, sizeof vname);
+    char age[12]; notif_fmt_age(n, age, sizeof age);
+    const bool short_look = power_service_get_state() == POWER_STATE_DISPLAY_OFF;
     lv_obj_t* top = lv_layer_top();
     s_banner = lv_obj_create(top);
     lv_obj_remove_style_all(s_banner);
-    lv_obj_set_size(s_banner, lv_pct(94), BANNER_HEIGHT);
-    /* Slide-in: önce ekran üstünde başla, sonra y=10'a kay */
-    lv_obj_set_pos(s_banner, 12, -BANNER_HEIGHT);
-    lv_obj_set_style_bg_color(s_banner, lv_color_make(0x2C, 0x2C, 0x2E), 0);
-    lv_obj_set_style_bg_opa(s_banner, LV_OPA_COVER, 0);
-    lv_obj_set_style_radius(s_banner, 22, 0);
-    lv_obj_set_style_border_width(s_banner, 0, 0);
-    lv_obj_set_style_pad_all(s_banner, 0, 0);
-    lv_obj_set_style_shadow_width(s_banner, 16, 0);
-    lv_obj_set_style_shadow_color(s_banner, lv_color_black(), 0);
-    lv_obj_set_style_shadow_opa(s_banner, LV_OPA_60, 0);
     lv_obj_clear_flag(s_banner, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_flag(s_banner, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(s_banner, banner_click_cb, LV_EVENT_CLICKED, (void*)(uintptr_t)uid);
+
+    if (short_look) {
+        lv_obj_set_size(s_banner, 410, 502);
+        lv_obj_set_pos(s_banner, 0, 0);
+        lv_obj_set_style_bg_color(s_banner, lv_color_black(), 0);
+        lv_obj_set_style_bg_opa(s_banner, LV_OPA_COVER, 0);
+        lv_obj_t* ic = notif_icon_create(s_banner, n, 136);
+        lv_obj_align(ic, LV_ALIGN_TOP_MID, 0, 86);
+        lv_obj_t* an = lv_label_create(s_banner);
+        lv_obj_set_style_text_font(an, notif_font(NF_FOOTNOTE), 0);
+        lv_obj_set_style_text_color(an, lv_color_make(0xA0, 0xA0, 0xA5), 0);
+        lv_label_set_text(an, vis.name);
+        lv_obj_align(an, LV_ALIGN_TOP_MID, 0, 238);
+        lv_obj_t* tt = lv_label_create(s_banner);
+        lv_obj_set_style_text_font(tt, notif_font(NF_SHORT_TITLE), 0);
+        lv_obj_set_style_text_color(tt, lv_color_white(), 0);
+        lv_obj_set_style_text_align(tt, LV_TEXT_ALIGN_CENTER, 0);
+        lv_obj_set_width(tt, 330);
+        lv_label_set_long_mode(tt, LV_LABEL_LONG_DOT);
+        lv_obj_set_height(tt, lv_font_get_line_height(lv_obj_get_style_text_font(tt, 0)));   /* LONG_DOT yalnız sabit yükseklikte keser; yoksa satır kayıp alttakine biner */
+        lv_obj_set_height(tt, 2 * 48);
+        lv_label_set_text(tt, shown_title[0] ? shown_title : vis.name);
+        lv_obj_align(tt, LV_ALIGN_TOP_MID, 0, 282);
+        s_current_uid = uid;
+        if (!dv.tap_full) {   /* Apple: "Tap to Show Full Notification" kapalı → birkaç sn sonra ayrıntı */
+            s_long_tmr = lv_timer_create(long_look_cb, SHORT_LOOK_MS, NULL);
+            lv_timer_set_repeat_count(s_long_tmr, 1);
+        }
+        /* 2026-12-07 (kullanıcı: "bildirim gelince direkt bildirimlerimi açıyor"): uzun görünüme kendiliğinden geçilmez.
+         * Apple'da uzun görünüm yalnız bilek kalkık kalıp bakılırsa gelir; bizde bakışı ayırt etmek için dokunuş
+         * kullanılır (dokun → ayrıntı). Kısa görünüm ekran kapanınca (notification_banner_on_display_off) ya da en geç
+         * SHORT_LOOK_HOLD_MS sonra kapanır; bildirim Bildirim Merkezi'nde okunmamış kalır. */
+        s_dismiss_tmr = lv_timer_create(dismiss_timer_cb, SHORT_LOOK_HOLD_MS, NULL);
+        lv_timer_set_repeat_count(s_dismiss_tmr, 1);
+        power_service_user_activity(POWER_WAKE_SRC_NOTIF);
+        ESP_LOGI(TAG, "kisa gorunum uid=%lu app=%s", (unsigned long)uid, n->app_id);
+        return;
+    }
+
+#ifdef DISP_CORNER_R
+    lv_obj_set_size(s_banner, 410 - 2 * 20, BANNER_HEIGHT);   /* köşe eğrisine girmesin */
+    lv_obj_set_pos(s_banner, 20, -BANNER_HEIGHT);
+#else
+    lv_obj_set_size(s_banner, lv_pct(94), BANNER_HEIGHT);
+    lv_obj_set_pos(s_banner, 12, -BANNER_HEIGHT);
+#endif
+    /* HIG: sistem bildirimleriyle uyumlu zemin = %18 beyaz (siyah üstünde ≈ #2E2E2E) */
+    lv_obj_set_style_bg_color(s_banner, lv_color_make(0x2E, 0x2E, 0x2E), 0);
+    lv_obj_set_style_bg_opa(s_banner, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(s_banner, 40, 0);
+    lv_obj_set_style_border_width(s_banner, 0, 0);
+    lv_obj_set_style_pad_all(s_banner, 0, 0);
+    lv_obj_set_style_shadow_width(s_banner, 0, 0);
     lv_obj_set_ext_click_area(s_banner, 12);
-    lv_obj_add_event_cb(s_banner, banner_click_cb, LV_EVENT_CLICKED,
-                         (void*)(uintptr_t)uid);
 
-    /* App icon */
-    const char* icon = NULL;
-    uint8_t r=0x8E, g=0x8E, b=0x93;
-    resolve_visual(n, &icon, &r, &g, &b);
+    lv_obj_t* ic = notif_icon_create(s_banner, n, 76);
+    lv_obj_align(ic, LV_ALIGN_LEFT_MID, 16, 0);
 
-    lv_obj_t* icon_bg = lv_obj_create(s_banner);
-    lv_obj_remove_style_all(icon_bg);
-    lv_obj_set_size(icon_bg, 54, 54);
-    lv_obj_set_pos(icon_bg, 16, 16);
-    lv_obj_set_style_bg_color(icon_bg, lv_color_make(r, g, b), 0);
-    lv_obj_set_style_bg_opa(icon_bg, LV_OPA_COVER, 0);
-    lv_obj_set_style_radius(icon_bg, 14, 0);
-    lv_obj_clear_flag(icon_bg, (lv_obj_flag_t)(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE));
+    lv_obj_t* an = lv_label_create(s_banner);
+    lv_obj_set_style_text_font(an, notif_font(NF_FOOTNOTE), 0);
+    lv_obj_set_style_text_color(an, lv_color_make(0xA0, 0xA0, 0xA5), 0);
+    lv_label_set_long_mode(an, LV_LABEL_LONG_DOT);
+    lv_obj_set_height(an, lv_font_get_line_height(lv_obj_get_style_text_font(an, 0)));   /* LONG_DOT yalnız sabit yükseklikte keser; yoksa satır kayıp alttakine biner */
+    lv_obj_set_width(an, BANNER_TEXT_W - 70);
+    lv_label_set_text(an, vis.name);
+    lv_obj_set_pos(an, 106, 14);
 
-    lv_obj_t* icon_lbl = lv_label_create(icon_bg);
-    lv_obj_set_style_text_font(icon_lbl, &lv_font_montserrat_24, 0);
-    lv_obj_set_style_text_color(icon_lbl, lv_color_white(), 0);
-    lv_label_set_text(icon_lbl, icon);
-    lv_obj_center(icon_lbl);
+    lv_obj_t* tm = lv_label_create(s_banner);
+    lv_obj_set_style_text_font(tm, notif_font(NF_FOOTNOTE), 0);
+    lv_obj_set_style_text_color(tm, lv_color_make(0xA0, 0xA0, 0xA5), 0);
+    lv_label_set_text(tm, age);
+    lv_obj_align(tm, LV_ALIGN_TOP_RIGHT, -22, 14);
 
-    /* Title (sender) — Türkçe karakter destekli custom font (v1.4.71) */
     lv_obj_t* title = lv_label_create(s_banner);
-    lv_obj_set_style_text_font(title, &lv_font_montserrat_20, 0);
+    lv_obj_set_style_text_font(title, notif_font(NF_HEADLINE), 0);
     lv_obj_set_style_text_color(title, lv_color_white(), 0);
-    lv_label_set_text(title, n->title[0] ? n->title : "Notification");
+    lv_label_set_text(title, shown_title[0] ? shown_title : vis.name);
     lv_label_set_long_mode(title, LV_LABEL_LONG_DOT);
-    lv_obj_set_width(title, 280);
-    lv_obj_set_pos(title, 84, 18);
+    lv_obj_set_height(title, lv_font_get_line_height(lv_obj_get_style_text_font(title, 0)));   /* LONG_DOT yalnız sabit yükseklikte keser; yoksa satır kayıp alttakine biner */
+    lv_obj_set_width(title, BANNER_TEXT_W);
+    lv_obj_set_pos(title, 106, 46);
 
-    /* Preview (message, single line) */
-    lv_obj_t* prev = lv_label_create(s_banner);
-    lv_obj_set_style_text_font(prev, &lv_font_montserrat_16, 0);
-    lv_obj_set_style_text_color(prev, lv_color_make(0xCC, 0xCC, 0xCE), 0);
-    lv_label_set_text(prev, n->message[0] ? n->message : "");
-    lv_label_set_long_mode(prev, LV_LABEL_LONG_DOT);
-    lv_obj_set_width(prev, 280);
-    lv_obj_set_pos(prev, 84, 50);
+    if (n->message[0] && !dv.privacy) {
+        lv_obj_t* prev = lv_label_create(s_banner);
+        lv_obj_set_style_text_font(prev, notif_font(NF_BODY), 0);
+        lv_obj_set_style_text_color(prev, lv_color_make(0xEB, 0xEB, 0xF0), 0);
+        { char m80[96]; notif_short(n->message, m80, sizeof m80); lv_label_set_text(prev, m80); }   /* tek satır: tamamını ölçme */
+        lv_label_set_long_mode(prev, LV_LABEL_LONG_DOT);
+        lv_obj_set_height(prev, lv_font_get_line_height(lv_obj_get_style_text_font(prev, 0)));   /* LONG_DOT yalnız sabit yükseklikte keser; yoksa satır kayıp alttakine biner */
+        lv_obj_set_width(prev, BANNER_TEXT_W);
+        lv_obj_set_pos(prev, 106, 90);
+    }
 
-    /* "Tap to open" hint, küçük */
-    lv_obj_t* hint = lv_label_create(s_banner);
-    lv_obj_set_style_text_font(hint, &lv_font_montserrat_14, 0);
-    lv_obj_set_style_text_color(hint, lv_color_make(0x6E, 0x6E, 0x73), 0);
-    lv_label_set_text(hint, "Tap to open");
-    lv_obj_align(hint, LV_ALIGN_BOTTOM_RIGHT, -16, -8);
-
-    /* Slide-down animasyon */
-    lv_anim_t a;
-    lv_anim_init(&a);
-    lv_anim_set_var(&a, s_banner);
-    lv_anim_set_values(&a, -BANNER_HEIGHT, 10);
-    lv_anim_set_time(&a, BANNER_ANIM_MS);
-    lv_anim_set_path_cb(&a, lv_anim_path_ease_out);
-    lv_anim_set_exec_cb(&a, [](void* obj, int32_t v) {
-        lv_obj_set_y((lv_obj_t*)obj, v);
-    });
-    lv_anim_start(&a);
+    /* 2026-12-07 (watchOS): üstten aşağı yaylı giriş (response 0,35 s, damping 0,72: hafif aşma), çizim kompozitörde */
+#ifdef DISP_CORNER_R
+    const int32_t y_son = 22;
+#else
+    const int32_t y_son = 10;
+#endif
+    s_exiting = false;
+    bant_komp_baslat();
+    perde_yay_baslat(&s_bant_yay, s_banner, bant_y, -BANNER_HEIGHT, y_son, 0.0f, PERDE_YAY_TEPKI_S, BANT_YAY_SONUM,
+                     bant_giris_bitti);
 
     s_current_uid = uid;
 
@@ -237,7 +418,7 @@ static void show_banner_for(uint32_t uid)
     lv_timer_set_repeat_count(s_dismiss_tmr, 1);
 
     /* Ekran wake — kullanıcı kilitliyse yansa, dim'deyse açılsın */
-    power_service_user_activity(POWER_WAKE_SRC_TOUCH_DIM);
+    power_service_user_activity(POWER_WAKE_SRC_NOTIF);
 
     ESP_LOGI(TAG, "show uid=%lu app=%s title=\"%s\"",
              (unsigned long)uid, n->app_id, n->title);
@@ -265,6 +446,15 @@ static void store_listener(notif_event_type_t evt, uint32_t uid, void* /*ud*/)
 
 /* ─── Public API ───────────────────────────────────────────────────────────── */
 
+bool notification_banner_should_kick(int evt, uint32_t uid)
+{
+    if (evt != NOTIF_EVENT_ADDED && evt != NOTIF_EVENT_MODIFIED) return true;   /* silme / temizleme: eski davranış */
+    const notification_entry_t* n = notification_store_get(uid);
+    if (!n || !n->alert || !n->title[0]) return false;   /* taslak / eski / sessiz: liste ekran açılınca güncellenir */
+    if (n->category == NOTIF_CAT_INCOMING_CALL) return notif_prefs_call_allowed(n);
+    return notif_prefs_delivery(n).wake;
+}
+
 esp_err_t notification_banner_init(void)
 {
     notification_store_add_listener(store_listener, NULL);
@@ -281,5 +471,23 @@ void notification_banner_dismiss(void)
 {
     /* UI thread'den çağrılabilir; lv_async_call kullanmaya gerek yok ama
      * defansif olarak yine de async at — caller power task da olabilir. */
-    lv_async_call([](void* /*a*/) { banner_remove(); }, NULL);
+    lv_async_call([](void* /*a*/) { banner_exit(); }, NULL);   /* 2026-12-07: yukarı kayarak çıkış */
+}
+
+/* 2026-12-05: hareket yöneticisi için — dokunuş bandın üstünde mi (ekran koordinatı) */
+bool notification_banner_hit(int x, int y)
+{
+    if (!s_banner) return false;
+    lv_area_t a; lv_obj_get_coords(s_banner, &a);
+    return x >= a.x1 - 12 && x <= a.x2 + 12 && y >= a.y1 - 12 && y <= a.y2 + 12;
+}
+
+void notification_banner_on_display_off(void)
+{
+    if (s_banner) lv_obj_add_flag(s_banner, LV_OBJ_FLAG_HIDDEN);   /* uyanışta bir kare bile görünmesin */
+    banner_remove();
+#if defined(NOTIF_SHEET) && NOTIF_SHEET
+    notif_center_close_now();
+#endif
+    control_center_close_now();   /* 2026-12-07: kontrol merkezi de bilek inince kapanır (bildirim perdesi gibi) */
 }

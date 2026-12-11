@@ -27,6 +27,8 @@
 #include <esp_log.h>
 #include <esp_timer.h>
 #include <string.h>
+#include <stdio.h>
+#include <time.h>
 
 #include <host/ble_hs.h>
 #include <host/ble_gatt.h>
@@ -75,6 +77,21 @@ static uint16_t       s_h_data_src_ccc    = 0;
 static uint8_t        s_ds_buf[512];
 static uint16_t       s_ds_len            = 0;
 static uint32_t       s_ds_expected_uid   = 0;
+
+/* 2026-12-05: istek kuyruğu. Bağlanınca iPhone onlarca "pre-existing" olayını art arda gönderir; eskiden her
+ * olay hemen yeni istek yazıp s_ds_len'i sıfırlıyordu, önceki yanıt yarıdayken birleştirme bozuluyor ve
+ * bildirimler içeriksiz kalıyordu. Artık aynı anda tek istek; yanıt tamamlanınca (ya da 2 sn sonra) sıradaki. */
+#define ANCS_REQ_Q        24
+#define ANCS_REQ_TIMEOUT  2000000LL
+#define ANCS_ATTR_COUNT   5                 /* APP_ID, TITLE, SUBTITLE, MESSAGE, DATE */
+#define ANCS_OLD_MAX_S    (24 * 3600)       /* bundan eski "pre-existing" bildirim saate alınmaz */
+#define ANCS_BANT_MAX_S   120               /* 2026-12-10: telefondaki tarihi bundan eski bildirim bant çıkarmaz */
+typedef struct { uint32_t uid; uint8_t flags, cat; } ancs_req_t;
+static ancs_req_t     s_req_q[ANCS_REQ_Q];
+static ancs_req_t     s_req_cur;                /* yanıtı beklenen istek (taslak yoksa girişi bundan kurarız) */
+static uint8_t        s_req_head = 0, s_req_n = 0;
+static bool           s_req_busy          = false;
+static int64_t        s_req_since         = 0;
 
 /* ─── ANCS protocol constants ──────────────────────────────────────────────── */
 
@@ -134,7 +151,7 @@ static void subscribe_to_notifications(void);
 static int  on_subscribe_complete(uint16_t conn_handle,
                                    const struct ble_gatt_error* error,
                                    struct ble_gatt_attr* attr, void* arg);
-static void request_notif_attrs(uint32_t notif_uid);
+static void request_notif_attrs(uint32_t notif_uid, uint8_t flags, uint8_t cat);
 static void handle_notif_source(const uint8_t* data, uint16_t len);
 static void handle_data_source(const uint8_t* data, uint16_t len);
 static void parse_attrs_response(const uint8_t* data, uint16_t len);
@@ -168,6 +185,7 @@ void ancs_service_on_disconnected(uint16_t conn_handle)
     s_h_data_src       = 0;
     s_h_data_src_ccc   = 0;
     s_ds_len           = 0;
+    s_req_n = 0; s_req_head = 0; s_req_busy = false;
     /* v1.4.71 — Disconnect'te store'u TEMİZLEME. iPhone BLE arada bir
      * disconnect/reconnect yapıyor (range, power save). Eski davranışta her
      * disconnect bildirimleri siliyordu → kullanıcı mesajı kaçırıyordu.
@@ -364,42 +382,46 @@ static void handle_notif_source(const uint8_t* data, uint16_t len)
         return;
     }
 
-    /* Pre-existing notifications (boot sonrası phone'da zaten varolanlar) —
-     * yine de fetch ederiz, kullanıcı eski mesajları görsün. */
+    bool pre = (flags & FLAG_PRE_EXISTING) != 0;
+    const notification_entry_t* old = notification_store_get(uid);
+    /* Yeniden bağlanınca iPhone aynı bildirimleri "pre-existing" olarak tekrar yollar: içeriği zaten varsa
+     * dokunma (eskiden boş taslakla eziliyor, içerik gelince bant yeniden çıkıyordu). */
+    if (pre && old && old->title[0]) return;
+    if (pre && !old) {
+        /* 2026-12-05: bağlanınca iPhone ~150 eski bildirim gönderiyor; her birine taslak açmak 20'lik halkayı
+         * doldurup gerçek içerikleri dışarı itiyordu. Eskiler taslaksız kuyruğa girer (kuyruk 24, en yeniler
+         * kalır), içerik gelince giriş kurulur. */
+        request_notif_attrs(uid, flags, cat_id);
+        return;
+    }
 
-    /* ADD veya MODIFY: stub entry hemen store'a yaz (metadata: kategori,
-     * flags, timestamp). Data Source attribute response geldiğinde aynı UID
-     * MODIFY ile gerçek title/message ile güncellenir. Banner MODIFIED
-     * eventinde de tetiklenip içeriği yeniler. */
+    /* ADD veya MODIFY: taslak giriş (kategori, bayraklar, zaman). Data Source yanıtı gelince aynı UID
+     * içerikle güncellenir; bant yalnız alert'li girişte ve içerik dolunca çıkar. */
     notification_entry_t e = {};
+    if (old) e = *old;                      /* MODIFY: içerik yenisi gelene kadar kalsın */
     e.uid             = uid;
     e.category        = (notif_category_t)cat_id;
-    e.received_us     = esp_timer_get_time();
+    if (!old) e.received_us = esp_timer_get_time();
+    if (!old) e.date  = (int64_t)time(NULL);   /* ANCS Date gelmezse geliş anı */
     e.is_silent       = (flags & FLAG_SILENT) != 0;
     e.is_important    = (flags & FLAG_IMPORTANT) != 0;
     e.has_positive_action = (flags & FLAG_POS_ACTION) != 0;
     e.has_negative_action = (flags & FLAG_NEG_ACTION) != 0;
-    /* Stub title boş — banner DS response gelene kadar bekleyecek (banner
-     * boş title'lı entry'leri skip eder). */
-    strncpy(e.title,   "",  sizeof(e.title) - 1);
-    strncpy(e.message, "",  sizeof(e.message) - 1);
+    e.pre_existing    = pre;
+    e.alert           = (evt_id == EVT_NOTIF_ADDED) && !pre && !e.is_silent;
     notification_store_add(&e, (evt_id == EVT_NOTIF_MODIFIED));
 
-    /* Now request the attributes for this notification UID. */
-    request_notif_attrs(uid);
+    request_notif_attrs(uid, flags, cat_id);
 }
 
 /* ─── Request notification attributes via Control Point ───────────────────── */
 
-static void request_notif_attrs(uint32_t uid)
+static void send_notif_attrs_req(const ancs_req_t* r)
 {
-    /* Command format:
-     *   CommandID (1) = 0
-     *   NotificationUID (4)
-     *   AttributeIDList: for each, AttrID (1), [MaxLen (2) if string]
-     *
-     * İstediğimiz alanlar: AppIdentifier, Title (max 32), Message (max 192).
-     * Subtitle çoğu WhatsApp grup'unda group adı; bu da güzel olur. */
+    uint32_t uid = r->uid;
+    s_req_cur = *r;
+    /* CommandID (1) = 0, NotificationUID (4), AttributeIDList: AttrID (1) [+ MaxLen (2) metinlerde].
+     * Date (yyyyMMdd'T'HHmmSS) uzunluk almaz. */
     uint8_t cmd[1 + 4 + 1 + (1+2) + (1+2) + (1+2) + 1];
     int p = 0;
     cmd[p++] = CMD_GET_NOTIF_ATTRS;
@@ -407,29 +429,55 @@ static void request_notif_attrs(uint32_t uid)
     cmd[p++] = (uid >>  8) & 0xFF;
     cmd[p++] = (uid >> 16) & 0xFF;
     cmd[p++] = (uid >> 24) & 0xFF;
-
     cmd[p++] = ATTR_APP_IDENTIFIER;
-
-    cmd[p++] = ATTR_TITLE;
-    cmd[p++] = 32 & 0xFF;
-    cmd[p++] = (32 >> 8) & 0xFF;
-
-    cmd[p++] = ATTR_SUBTITLE;
-    cmd[p++] = 32 & 0xFF;
-    cmd[p++] = (32 >> 8) & 0xFF;
-
-    cmd[p++] = ATTR_MESSAGE;
-    cmd[p++] = 192 & 0xFF;
-    cmd[p++] = (192 >> 8) & 0xFF;
+    cmd[p++] = ATTR_TITLE;    cmd[p++] = 32;  cmd[p++] = 0;
+    cmd[p++] = ATTR_SUBTITLE; cmd[p++] = 32;  cmd[p++] = 0;
+    cmd[p++] = ATTR_MESSAGE;  cmd[p++] = 192; cmd[p++] = 0;
+    cmd[p++] = ATTR_DATE;
 
     s_ds_expected_uid = uid;
     s_ds_len = 0;
+    s_req_busy = true;
+    s_req_since = esp_timer_get_time();
 
-    int rc = ble_gattc_write_flat(s_conn_handle, s_h_ctrl_point,
-                                    cmd, p, NULL, NULL);
+    int rc = ble_gattc_write_flat(s_conn_handle, s_h_ctrl_point, cmd, p, NULL, NULL);
     if (rc != 0) {
         ESP_LOGE(TAG, "CP write fail: %d", rc);
+        s_req_busy = false;
     }
+}
+
+static void req_next(void)
+{
+    s_req_busy = false;
+    while (s_req_n) {
+        ancs_req_t r = s_req_q[s_req_head];
+        s_req_head = (s_req_head + 1) % ANCS_REQ_Q;
+        s_req_n--;
+        bool pre = (r.flags & FLAG_PRE_EXISTING) != 0;
+        if (!pre && !notification_store_get(r.uid)) continue;   /* yeni bildirim bu arada silinmiş */
+        send_notif_attrs_req(&r);
+        if (s_req_busy) return;
+    }
+}
+
+static void request_notif_attrs(uint32_t uid, uint8_t flags, uint8_t cat)
+{
+    ancs_req_t r = { uid, flags, cat };
+    if (s_req_busy && esp_timer_get_time() - s_req_since > ANCS_REQ_TIMEOUT) {
+        ESP_LOGW(TAG, "uid=%lu yaniti gelmedi, siradakine geciliyor", (unsigned long)s_ds_expected_uid);
+        s_req_busy = false;
+    }
+    if (!s_req_busy && s_req_n == 0) { send_notif_attrs_req(&r); return; }
+    for (uint8_t i = 0; i < s_req_n; i++)
+        if (s_req_q[(s_req_head + i) % ANCS_REQ_Q].uid == uid) return;   /* zaten sırada */
+    if (s_req_n == ANCS_REQ_Q) {                                     /* dolu: en eskisini at */
+        s_req_head = (s_req_head + 1) % ANCS_REQ_Q;
+        s_req_n--;
+    }
+    s_req_q[(s_req_head + s_req_n) % ANCS_REQ_Q] = r;
+    s_req_n++;
+    if (!s_req_busy) req_next();
 }
 
 /* ─── Data Source handler (multi-packet attribute response) ───────────────── */
@@ -460,7 +508,7 @@ static void handle_data_source(const uint8_t* data, uint16_t len)
 static void parse_attrs_response(const uint8_t* data, uint16_t len)
 {
     if (len < 5) return;
-    if (data[0] != CMD_GET_NOTIF_ATTRS) return;
+    if (data[0] != CMD_GET_NOTIF_ATTRS) { s_ds_len = 0; return; }   /* başı kayık parça: at */
 
     uint32_t uid = (uint32_t)data[1]       |
                    ((uint32_t)data[2] << 8) |
@@ -475,6 +523,21 @@ static void parse_attrs_response(const uint8_t* data, uint16_t len)
     } else {
         entry.uid = uid;
         entry.received_us = esp_timer_get_time();
+        entry.date = (int64_t)time(NULL);
+        if (s_req_cur.uid == uid) {         /* taslaksız (pre-existing) istek: bayraklar kuyruktan */
+            uint8_t f = s_req_cur.flags;
+            entry.category            = (notif_category_t)s_req_cur.cat;
+            entry.is_silent           = (f & FLAG_SILENT) != 0;
+            entry.is_important        = (f & FLAG_IMPORTANT) != 0;
+            entry.has_positive_action = (f & FLAG_POS_ACTION) != 0;
+            entry.has_negative_action = (f & FLAG_NEG_ACTION) != 0;
+            entry.pre_existing        = (f & FLAG_PRE_EXISTING) != 0;
+        }
+    }
+
+    if (uid != s_ds_expected_uid) {          /* beklenmeyen/eski yanıt: at */
+        s_ds_len = 0;
+        return;
     }
 
     uint16_t p = 5;
@@ -510,37 +573,65 @@ static void parse_attrs_response(const uint8_t* data, uint16_t len)
             memcpy(entry.message, data + p, copy);
             entry.message[copy] = '\0';
             break;
+        case ATTR_DATE:                      /* yyyyMMdd'T'HHmmSS, telefonun yerel saati */
+            if (attr_len >= 15) {
+                const char* d = (const char*)data + p;
+                int v[6]; const int off[6] = {0, 4, 6, 9, 11, 13}, w[6] = {4, 2, 2, 2, 2, 2};
+                bool ok = true;
+                for (int k = 0; k < 6 && ok; k++) {
+                    v[k] = 0;
+                    for (int j = 0; j < w[k]; j++) {
+                        char c = d[off[k] + j];
+                        if (c < '0' || c > '9') { ok = false; break; }
+                        v[k] = v[k] * 10 + (c - '0');
+                    }
+                }
+                if (ok) {
+                    struct tm t = {};
+                    t.tm_year = v[0] - 1900; t.tm_mon = v[1] - 1; t.tm_mday = v[2];
+                    t.tm_hour = v[3]; t.tm_min = v[4]; t.tm_sec = v[5]; t.tm_isdst = 0;
+                    time_t ep = mktime(&t);
+                    if (ep > 1700000000) entry.date = (int64_t)ep;
+                }
+            }
+            break;
         default:
             break;
         }
         p += attr_len;
-        parsed_any = 1;
+        parsed_any++;
     }
+    /* Paket sınırı tam bir öznitelik sonuna denk gelirse döngü erken biter: hepsi gelmeden kaydetme. */
+    if (parsed_any < ANCS_ATTR_COUNT) return;
 
-    if (parsed_any) {
-        /* DEBUG (v1.4.72): Türkçe karakter teşhisi — title/message'in raw
-         * byte'larını hex olarak dump et. UTF-8 ise ü = C3 BC bekleriz;
-         * Latin-9/ISO-8859-9 ise FC; başka bir şey ise teşhis edebilelim. */
-        ESP_LOGI(TAG, "DEBUG title bytes: \"%s\"", entry.title);
-        for (size_t i = 0; i < strlen(entry.title); i++) {
-            ESP_LOGI(TAG, "  title[%zu] = 0x%02X ('%c')",
-                     i, (unsigned char)entry.title[i],
-                     (entry.title[i] >= 0x20 && entry.title[i] < 0x7F)
-                       ? entry.title[i] : '.');
-        }
-        ESP_LOGI(TAG, "DEBUG msg bytes: \"%s\"", entry.message);
-        for (size_t i = 0; i < strlen(entry.message) && i < 32; i++) {
-            ESP_LOGI(TAG, "  msg[%zu] = 0x%02X ('%c')",
-                     i, (unsigned char)entry.message[i],
-                     (entry.message[i] >= 0x20 && entry.message[i] < 0x7F)
-                       ? entry.message[i] : '.');
+    s_ds_len = 0;   /* birleştirme sıfırlanır */
+    time_t now = time(NULL);
+    if (entry.pre_existing && now > 1700000000 && entry.date > 0 && now - entry.date > ANCS_OLD_MAX_S) {
+        /* Telefonun bildirim merkezinde günlerdir duran eskiler saate taşınmaz. */
+        ESP_LOGI(TAG, "uid=%lu eski (%lld sa), alinmadi", (unsigned long)uid, (long long)((now - entry.date) / 3600));
+        if (existing) notification_store_remove(uid);
+    } else {
+        /* 2026-12-10 kullanıcı: "BLE bildirimine tıklayınca üst üste binen bildirimler" + yeniden bağlanmada eski bir
+         * bildirimin bandı. Kayıt (27:8c): yeniden bağlanınca iPhone ilk bildirimi (uid 0, arama) PreExisting bayrağı
+         * OLMADAN yolladı → yeni sanılıp bant çıktı. Bayrağa güvenilmez: telefondaki tarihi ANCS_BANT_MAX_S'den eski olan
+         * bildirim bant / titreşim çıkarmaz, yalnız listeye (okunmamış) girer. */
+        if (entry.alert && now > 1700000000 && entry.date > 0 && now - entry.date > ANCS_BANT_MAX_S) {
+            ESP_LOGI(TAG, "uid=%lu %lld sn once gelmis: bant yok (yalniz liste)", (unsigned long)uid, (long long)(now - entry.date));
+            entry.alert = false;
         }
         notification_store_add(&entry, /*is_modify=*/true);
-        s_ds_len = 0;   /* assembly reset */
     }
+    req_next();
 }
 
 /* ─── Dismiss action ───────────────────────────────────────────────────────── */
+
+void ancs_service_debug(char* out, size_t cap)
+{
+    snprintf(out, cap, "ancs durum=%d conn=%d NS=%d DS=%d CP=%d kuyruk=%u mesgul=%d bekl_uid=%lu ds_len=%u",
+             (int)s_state, s_conn_handle, s_h_notif_src, s_h_data_src, s_h_ctrl_point, s_req_n, s_req_busy,
+             (unsigned long)s_ds_expected_uid, s_ds_len);
+}
 
 esp_err_t ancs_service_dismiss(uint32_t uid)
 {
@@ -564,4 +655,16 @@ esp_err_t ancs_service_dismiss(uint32_t uid)
     /* Optimistically remove local copy — ANCS NOTIF_REMOVED event de gelir */
     notification_store_remove(uid);
     return ESP_OK;
+}
+
+/* 2026-12-06 çağrı ekranı: gelen aramayı aç (olumlu) / reddet (olumsuz). Ses iPhone'da kalır (çipte klasik BT yok). */
+esp_err_t ancs_service_perform(uint32_t uid, bool positive)
+{
+    if (s_state != ANCS_S_READY || s_h_ctrl_point == 0) return ESP_ERR_INVALID_STATE;
+    uint8_t cmd[6] = {CMD_PERFORM_NOTIF_ACTION, (uint8_t)(uid & 0xFF), (uint8_t)((uid >> 8) & 0xFF),
+                      (uint8_t)((uid >> 16) & 0xFF), (uint8_t)((uid >> 24) & 0xFF),
+                      (uint8_t)(positive ? ACTION_POSITIVE : ACTION_NEGATIVE)};
+    const int rc = ble_gattc_write_flat(s_conn_handle, s_h_ctrl_point, cmd, sizeof(cmd), NULL, NULL);
+    ESP_LOGI(TAG, "eylem uid=%lu %s rc=%d", (unsigned long)uid, positive ? "OLUMLU" : "OLUMSUZ", rc);
+    return rc == 0 ? ESP_OK : ESP_FAIL;
 }

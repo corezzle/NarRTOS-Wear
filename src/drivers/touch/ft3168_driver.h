@@ -1,4 +1,5 @@
 #pragma once
+/* Dokunmatik API'si. 2026-12-06: tek uygulayıcı cst820_driver.cpp (NAR saat); FT3168 sürücüsü silindi. */
 #include <esp_err.h>
 #include <stdint.h>
 #include <stdbool.h>
@@ -23,3 +24,5 @@ esp_err_t ft3168_read(ft3168_point_t* out);
  * Saat deep sleep prep'inde icm42670_suspend ile birlikte çağrılır.
  */
 esp_err_t ft3168_suspend(void);
+/** Standby'dan hızlı uyandırma (RST darbesi + ayarlar). */
+esp_err_t ft3168_resume(void);

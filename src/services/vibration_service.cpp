@@ -1,4 +1,3 @@
-#ifdef TRACKER_FEATURES
 #include "vibration_service.h"
 #include "../drivers/display/co5300_driver.h"
 #include "ui_service.h"
@@ -173,4 +172,3 @@ int      vibration_service_level(void)
 uint16_t vibration_service_taps_per_min(void) { return s_tpm; }
 uint32_t vibration_service_since_last_s(void)
 { return s_last_us ? (uint32_t)((esp_timer_get_time() - s_last_us) / 1000000) : UINT32_MAX; }
-#endif /* TRACKER_FEATURES */

@@ -16,7 +16,6 @@
  * (`set ble ayna on`, command_service).
  */
 
-#if defined(BOARD_VARIANT_LCD128) || defined(BOARD_VARIANT_NAR)   /* 2026-11-09: NAR'da da (nabız/SD sonuçları telefondan) */
 
 #include "ble_cmd_service.h"
 #include "command_service.h"
@@ -56,6 +55,7 @@ static const ble_uuid128_t s_res_uuid = BLE_UUID128_INIT(
     0x04, 0x00, 0x53, 0x4f, 0x54, 0x52, 0x52, 0x41,
     0x4e, 0x00, 0x64, 0x6d, 0x63, 0x00, 0x01, 0x4e);
 static uint16_t s_tx_val_handle = 0;
+static volatile uint16_t s_app_conn = BLE_HS_CONN_HANDLE_NONE;   /* eşlik uygulamasının son yazdığı bağlantı */
 static uint16_t s_res_val_handle = 0;
 
 static int res_chr_access(uint16_t conn_handle, uint16_t attr_handle, struct ble_gatt_access_ctxt* ctxt, void* arg)
@@ -106,6 +106,17 @@ void ble_cmd_notify_line(const char* line)
     ble_notify_satir(ble_service_get_conn_handle(), line, true);
 }
 
+bool ble_cmd_push(const char* line)
+{
+    const uint16_t conn = s_app_conn;
+    if (conn == BLE_HS_CONN_HANDLE_NONE || s_tx_val_handle == 0 || !line) return false;
+    struct os_mbuf* om = ble_hs_mbuf_from_flat(line, (uint16_t)strnlen(line, CMD_BLE_CHUNK));
+    if (!om) return false;
+    const int rc = ble_gatts_notify_custom(conn, s_tx_val_handle, om);
+    if (rc != 0) s_app_conn = BLE_HS_CONN_HANDLE_NONE;   /* bağlantı gitmiş: yeniden yazana kadar sus */
+    return rc == 0;
+}
+
 /* ── Komut işçisi: uzun komutlar (mic nabiz, sdrec) host task'ı bloklamasın ─ */
 typedef struct { char line[CMD_BLE_LINE_MAX]; uint16_t conn; } ble_cmd_job_t;
 static QueueHandle_t s_queue = NULL;
@@ -134,6 +145,7 @@ static int cmd_chr_access(uint16_t conn_handle, uint16_t attr_handle,
         line[len] = '\0';
 
         ESP_LOGI(TAG, "cmd from phone: '%s'", line);
+        s_app_conn = conn_handle;
         ble_cmd_job_t job; memcpy(job.line, line, sizeof job.line); job.conn = conn_handle;
         if (!s_queue || xQueueSend(s_queue, &job, 0) != pdTRUE) {
             ble_notify_satir(conn_handle, "[cmd] ERR: mesgul (onceki komut suruyor)", false);   /* host görevi: bekleme yok */
@@ -193,7 +205,7 @@ esp_err_t ble_cmd_gatt_register(void)
     if (!s_queue) {
         s_queue = xQueueCreate(4, sizeof(ble_cmd_job_t));
         /* 8 KB dahili yığın (komutlar NVS/flaş yazabilir → PSRAM yığın olmaz): mic nabiz/sdrec burada koşar, yanıtlar NimBLE notify */
-        if (!s_queue || xTaskCreatePinnedToCore(ble_cmd_worker, "ble_cmd", 8192, NULL, 3, NULL, 1) != pdPASS) {
+        if (!s_queue || xTaskCreatePinnedToCore(ble_cmd_worker, "ble_cmd", 6144 /* 2026-12-06: en çok ~1 KB kullanıldı (bellek komutu); Wi-Fi için iç RAM */, NULL, 3, NULL, 1) != pdPASS) {
             ESP_LOGE(TAG, "ble_cmd worker olusturulamadi");
             return ESP_FAIL;
         }
@@ -202,4 +214,3 @@ esp_err_t ble_cmd_gatt_register(void)
     return ESP_OK;
 }
 
-#endif /* BOARD_VARIANT_LCD128 || BOARD_VARIANT_NAR */

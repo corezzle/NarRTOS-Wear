@@ -8,7 +8,7 @@ bu Python scripti aynı LAN üzerinde manifest + firmware sunar.
 
 Kullanım:
     1. Bu klasöre veya başka bir klasöre `firmware.bin`'i kopyala (PlatformIO
-       build output: .pio/build/esp32s3_wearable/firmware.bin).
+       build output: .pio/build/nar_esp32s3_saat/firmware.bin).
     2. Aynı klasörde `manifest.json` oluştur (örnek aşağıda).
     3. Bilgisayarın LAN IP'sini öğren (macOS: `ipconfig getifaddr en0`,
        Linux: `hostname -I`, Windows: `ipconfig`).
@@ -74,7 +74,7 @@ def autogen_manifest(serve_dir: Path, lan_ip: str, port: int,
     if not fw_path.exists():
         print(f"[serve_ota] HATA: firmware.bin yok ({serve_dir})")
         print(f"[serve_ota] Önce şunu çalıştır:")
-        print(f"             cp .pio/build/esp32s3_wearable/firmware.bin {serve_dir}/")
+        print(f"             cp .pio/build/nar_esp32s3_saat/firmware.bin {serve_dir}/")
         sys.exit(1)
 
     size = fw_path.stat().st_size

@@ -13,8 +13,8 @@ Yükleme adresleri ve flash bayrakları elle tutulmaz: PlatformIO'nun kendi uplo
 (sahte porta kuru deneme) okunur; galeri bölümü ortamın partisyon CSV'sinden gelir.
 
 Kullanım:
-  python3 scripts/release.py                       # iki ortamı derle, release/v<sürüm>/ üret
-  python3 scripts/release.py --env esp32s3_wearable --no-build
+  python3 scripts/release.py                       # saat ortamını derle, release/v<sürüm>/ üret
+  python3 scripts/release.py --env nar_esp32s3_saat --no-build
   python3 scripts/release.py --upload https://ota.corezzle.com   # OTA imajını backend'e gönder
      (OTA_ADMIN_TOKEN ortam değişkeni gerekir; yalnız --upload-env ortamının imajı gider,
       backend sürüm başına tek dosya tutar)
@@ -28,11 +28,9 @@ if not os.path.exists(PIO):
     PIO = shutil.which("pio") or PIO
 if not os.path.exists(PIO_PY):
     PIO_PY = sys.executable
-DEFAULT_ENVS = ["esp32s3_wearable", "esp32s3_lcd128"]
+DEFAULT_ENVS = ["nar_esp32s3_saat"]   # 2026-12-06: tek ortam; diğer kartlar emekli
 # Imager ve tarayıcı sayfasında görünen kart adları (arayüz İngilizce).
-BOARD_NAMES = {"esp32s3_wearable": "NarRTOS Wear · 410×502 AMOLED",
-               "esp32s3_lcd128": "NarRTOS Wear · 240×240 round LCD",
-               "esp32s3_18inch": "NarRTOS Wear · 1.8\" AMOLED"}
+BOARD_NAMES = {"nar_esp32s3_saat": "NAR-ESP32S3R16"}
 CHIP = "esp32s3"
 
 
@@ -54,7 +52,7 @@ def version_code(ver):
 
 def env_partitions(env):
     """platformio.ini'den ortamın partisyon CSV'sini bul (extends zincirini izler)."""
-    cp = configparser.ConfigParser(interpolation=None)
+    cp = configparser.ConfigParser(interpolation=None, inline_comment_prefixes=(";",))   # "x.csv   ; not" satırları
     cp.read(os.path.join(ROOT, "platformio.ini"), encoding="utf-8")
     sec = f"env:{env}"
     seen = set()
@@ -205,7 +203,7 @@ def main():
     ap.add_argument("--out", help="çıktı klasörü (varsayılan release/v<sürüm>)")
     ap.add_argument("--gallery", default=os.path.join(ROOT, "build_assets/gallery_pack.bin"), help="lcd128 galeri paketi")
     ap.add_argument("--upload", metavar="BACKEND_URL", help="OTA uygulama imajını backend'e gönder (/releases/upload)")
-    ap.add_argument("--upload-env", default="esp32s3_wearable", help="backend'e hangi ortamın imajı gitsin")
+    ap.add_argument("--upload-env", default="nar_esp32s3_saat", help="backend'e hangi ortamın imajı gitsin")
     ap.add_argument("--channel", default="stable")
     ap.add_argument("--notes", default="")
     a = ap.parse_args()

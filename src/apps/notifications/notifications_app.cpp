@@ -15,7 +15,10 @@
  *   - Action buttons (Answer/Decline call)
  */
 
+#include "../../services/notif_visual.h"
 #include "notifications_app.h"
+#include <time.h>
+#include <stdio.h>
 #include "../../core/app_manager.h"
 #include "../../services/notification_store.h"
 #include "../../services/ble_service.h"
@@ -29,12 +32,13 @@
  * (kullanıcı şüphesi: display sorununa sebep olabilir, test edilecek) — şu
  * an LVGL'in stock montserrat font'larına geri dönüyoruz. Display çalışırsa
  * font integration sorunlu, çalışmazsa başka sebep. */
-/* LV_FONT_DECLARE(notif_font_16); */
-/* LV_FONT_DECLARE(notif_font_20); */
-/* LV_FONT_DECLARE(notif_font_24); */
+LV_FONT_DECLARE(notif_font_16);   /* 2026-12-05: Türkçe fontlar geri (ekran sorunu konnektörmüş) */
+LV_FONT_DECLARE(notif_font_20);
+LV_FONT_DECLARE(notif_font_24);
 
 static const char* TAG = "Notif";
 
+#define LIST_ROW_H 132   /* 2026-12-06 HIG: simge + ad/zaman + başlık + metin */
 static lv_obj_t*  s_screen        = NULL;
 static lv_obj_t*  s_list_view     = NULL;
 static lv_obj_t*  s_detail_view   = NULL;
@@ -163,17 +167,8 @@ static void build_empty(lv_obj_t* parent)
     lv_obj_t* sub = lv_label_create(s_empty_view);
     lv_obj_set_style_text_color(sub, lv_color_make(0x8E, 0x8E, 0x93), 0);
     lv_obj_set_style_text_align(sub, LV_TEXT_ALIGN_CENTER, 0);
-#ifdef BOARD_VARIANT_LCD128
-    /* Session 38: 340 px genişlik AMOLED içindi — 240 ekranda "Pair your
-     * iPhone in Bluetooth settings" (tw=308) iki yandan kırpılıyordu.
-     * Dar genişlik + küçük font → metin satırlara sarıyor. */
-    lv_obj_set_style_text_font(sub, &lv_font_montserrat_14, 0);
-    lv_obj_set_width(sub, 170);
-    lv_label_set_long_mode(sub, LV_LABEL_LONG_WRAP);
-#else
     lv_obj_set_style_text_font(sub, &lv_font_montserrat_16, 0);
     lv_obj_set_width(sub, 340);
-#endif
     ble_state_t bs = ble_service_get_state();
     if (bs == BLE_STATE_BONDED) {
         lv_label_set_text(sub, "You're all caught up");
@@ -193,26 +188,46 @@ static void list_row_click_cb(lv_event_t* e)
     show_detail(uid);
 }
 
+/* Satır sağ üstündeki zaman: bugün "14:32", dün "Dün", bu hafta "Pzt", daha eski "3 Ara". */
+static void format_when(int64_t date, char* out, size_t cap)
+{
+    out[0] = 0;
+    time_t now = time(NULL);
+    if (date <= 0 || now < 1700000000) return;
+    time_t d = (time_t)date;
+    struct tm tn, td;
+    localtime_r(&now, &tn);
+    localtime_r(&d, &td);
+    struct tm a = tn; a.tm_hour = 0; a.tm_min = 0; a.tm_sec = 0;
+    struct tm b = td; b.tm_hour = 0; b.tm_min = 0; b.tm_sec = 0;
+    long days = (long)((mktime(&a) - mktime(&b)) / 86400);
+    static const char* const gun[7] = {"Paz", "Pzt", "Sal", "\xC3\x87ar", "Per", "Cum", "Cmt"};
+    static const char* const ay[12] = {"Oca", "\xC5\x9Eub", "Mar", "Nis", "May", "Haz",
+                                       "Tem", "A\xC4\x9Fu", "Eyl", "Eki", "Kas", "Ara"};
+    if (days <= 0)      snprintf(out, cap, "%02d:%02d", td.tm_hour, td.tm_min);
+    else if (days == 1) snprintf(out, cap, "D\xC3\xBCn");
+    else if (days < 7)  snprintf(out, cap, "%s", gun[td.tm_wday]);
+    else                snprintf(out, cap, "%d %s", td.tm_mday, ay[td.tm_mon]);
+}
+
 static void build_list_row(lv_obj_t* parent, const notification_entry_t* n, int32_t y)
 {
-    const app_visual_t* vis = resolve_visual(n);
-    const char* icon_glyph = NULL;
-    uint8_t r=0x8E, g=0x8E, b=0x93;
-    if (vis) {
-        icon_glyph = vis->icon;
-        r = vis->cr; g = vis->cg; b = vis->cb;
-    } else {
-        category_fallback(n, &icon_glyph, &r, &g, &b);
-    }
-
-    /* Row container */
+    /* 2026-12-06 Apple HIG (notif_visual.h): %18 beyaz zemin, yuvarlak simge, uygulama adı + zaman (Footnote),
+     * başlık (Headline), metnin ilk satırı (Body). */
+    notif_vis_t vis; char vname[24]; notif_visual_get(n, &vis, vname, sizeof vname);
     lv_obj_t* row = lv_obj_create(parent);
     lv_obj_remove_style_all(row);
-    lv_obj_set_size(row, lv_pct(96), 84);
+#ifdef DISP_CORNER_R
+    lv_obj_set_size(row, 410 - 2 * 20, LIST_ROW_H);
+    lv_obj_set_pos(row, 20, y);
+#else
+    lv_obj_set_size(row, lv_pct(96), LIST_ROW_H);
     lv_obj_set_pos(row, 8, y);
-    lv_obj_set_style_bg_color(row, lv_color_make(0x1C, 0x1C, 0x1E), 0);
-    lv_obj_set_style_bg_opa(row, LV_OPA_COVER, 0);
-    lv_obj_set_style_radius(row, 14, 0);
+#endif
+    /* 2026-12-08 Apple cam kart: beyaz %18 — perdenin buğulu zemini içinden görünür (kompozitör CAM_KART_OPA ile aynı) */
+    lv_obj_set_style_bg_color(row, lv_color_white(), 0);
+    lv_obj_set_style_bg_opa(row, 46, 0);
+    lv_obj_set_style_radius(row, 32, 0);
     lv_obj_set_style_border_width(row, 0, 0);
     lv_obj_set_style_pad_all(row, 0, 0);
     lv_obj_clear_flag(row, LV_OBJ_FLAG_SCROLLABLE);
@@ -220,39 +235,44 @@ static void build_list_row(lv_obj_t* parent, const notification_entry_t* n, int3
     lv_obj_set_user_data(row, (void*)(uintptr_t)n->uid);
     lv_obj_add_event_cb(row, list_row_click_cb, LV_EVENT_CLICKED, (void*)(uintptr_t)n->uid);
 
-    /* App icon */
-    lv_obj_t* icon_bg = lv_obj_create(row);
-    lv_obj_remove_style_all(icon_bg);
-    lv_obj_set_size(icon_bg, 50, 50);
-    lv_obj_set_pos(icon_bg, 16, 17);
-    lv_obj_set_style_bg_color(icon_bg, lv_color_make(r, g, b), 0);
-    lv_obj_set_style_bg_opa(icon_bg, LV_OPA_COVER, 0);
-    lv_obj_set_style_radius(icon_bg, 12, 0);
-    lv_obj_clear_flag(icon_bg, (lv_obj_flag_t)(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE));
+    lv_obj_t* ic = notif_icon_create(row, n, 60);
+    lv_obj_set_pos(ic, 16, 16);
 
-    lv_obj_t* icon_lbl = lv_label_create(icon_bg);
-    lv_obj_set_style_text_font(icon_lbl, &lv_font_montserrat_24, 0);
-    lv_obj_set_style_text_color(icon_lbl, lv_color_white(), 0);
-    lv_label_set_text(icon_lbl, icon_glyph);
-    lv_obj_center(icon_lbl);
+    lv_obj_t* an = lv_label_create(row);
+    lv_obj_set_style_text_font(an, notif_font(NF_FOOTNOTE), 0);
+    lv_obj_set_style_text_color(an, lv_color_make(0xA0, 0xA0, 0xA5), 0);
+    lv_label_set_long_mode(an, LV_LABEL_LONG_DOT);
+    lv_obj_set_height(an, lv_font_get_line_height(lv_obj_get_style_text_font(an, 0)));   /* LONG_DOT yalnız sabit yükseklikte keser; yoksa satır kayıp alttakine biner */
+    lv_obj_set_width(an, 180);
+    lv_label_set_text(an, vis.name);
+    lv_obj_set_pos(an, 90, 12);
 
-    /* Title (sender) — Türkçe karakter destekli custom font (v1.4.71) */
+    char when[12]; notif_fmt_age(n, when, sizeof when);
+    lv_obj_t* tl = lv_label_create(row);
+    lv_obj_set_style_text_font(tl, notif_font(NF_FOOTNOTE), 0);
+    lv_obj_set_style_text_color(tl, lv_color_make(0xA0, 0xA0, 0xA5), 0);
+    lv_label_set_text(tl, when);
+    lv_obj_align(tl, LV_ALIGN_TOP_RIGHT, -20, 12);
+
     lv_obj_t* title = lv_label_create(row);
-    lv_obj_set_style_text_font(title, &lv_font_montserrat_20, 0);
+    lv_obj_set_style_text_font(title, notif_font(NF_HEADLINE), 0);
     lv_obj_set_style_text_color(title, lv_color_white(), 0);
-    lv_label_set_text(title, n->title[0] ? n->title : "(no title)");
+    lv_label_set_text(title, n->title[0] ? n->title : vis.name);
     lv_label_set_long_mode(title, LV_LABEL_LONG_DOT);
-    lv_obj_set_width(title, 280);
-    lv_obj_set_pos(title, 78, 14);
+    lv_obj_set_height(title, lv_font_get_line_height(lv_obj_get_style_text_font(title, 0)));   /* LONG_DOT yalnız sabit yükseklikte keser; yoksa satır kayıp alttakine biner */
+    lv_obj_set_width(title, 250);
+    lv_obj_set_pos(title, 90, 42);
 
-    /* Preview (message, single line) */
-    lv_obj_t* prev = lv_label_create(row);
-    lv_obj_set_style_text_font(prev, &lv_font_montserrat_16, 0);
-    lv_obj_set_style_text_color(prev, lv_color_make(0xAE, 0xAE, 0xB2), 0);
-    lv_label_set_text(prev, n->message[0] ? n->message : "");
-    lv_label_set_long_mode(prev, LV_LABEL_LONG_DOT);
-    lv_obj_set_width(prev, 280);
-    lv_obj_set_pos(prev, 78, 46);
+    if (n->message[0]) {
+        lv_obj_t* prev = lv_label_create(row);
+        lv_obj_set_style_text_font(prev, notif_font(NF_BODY), 0);
+        lv_obj_set_style_text_color(prev, lv_color_make(0xEB, 0xEB, 0xF0), 0);
+        { char m80[96]; notif_short(n->message, m80, sizeof m80); lv_label_set_text(prev, m80); }   /* tek satır: tamamını ölçme */
+        lv_label_set_long_mode(prev, LV_LABEL_LONG_DOT);
+        lv_obj_set_height(prev, lv_font_get_line_height(lv_obj_get_style_text_font(prev, 0)));   /* LONG_DOT yalnız sabit yükseklikte keser; yoksa satır kayıp alttakine biner */
+        lv_obj_set_width(prev, 250);
+        lv_obj_set_pos(prev, 90, 84);
+    }
 }
 
 static void rebuild_list(void)
@@ -272,15 +292,38 @@ static void rebuild_list(void)
     lv_obj_set_style_text_font(header, &lv_font_montserrat_24, 0);
     lv_obj_set_style_text_color(header, lv_color_white(), 0);
     lv_label_set_text(header, "Notifications");
+#ifdef DISP_CORNER_R
+    /* 2026-12-05: köşeleri yuvarlak ekran — başlık ortada, köşe eğrisine girmesin */
+    lv_obj_align(header, LV_ALIGN_TOP_MID, 0, 22);
+    int32_t y = 70;
+#else
     lv_obj_set_pos(header, 24, 16);
-
     int32_t y = 64;
-    for (size_t i = 0; i < count; i++) {
+#endif
+    /* 2026-12-05: telefondaki zamana göre yeniden eskiye. Aynı zamanlılar geliş sırasını korur
+     * (kararlı ekleme sıralaması; depo sırası 0 = en son gelen). */
+    const notification_entry_t* order[NOTIF_STORE_CAPACITY];
+    size_t m = 0;
+    for (size_t i = 0; i < count && m < NOTIF_STORE_CAPACITY; i++) {
         const notification_entry_t* n = notification_store_at(i);
         if (!n) continue;
-        build_list_row(s_list_view, n, y);
-        y += 92;
+        if (!n->title[0] && !n->message[0]) continue;   /* içeriği henüz gelmemiş taslak ("(no title)") */
+        size_t j = m++;
+        while (j > 0 && order[j - 1]->date < n->date) { order[j] = order[j - 1]; j--; }
+        order[j] = n;
     }
+    for (size_t i = 0; i < m; i++) {
+        build_list_row(s_list_view, order[i], y);
+        y += LIST_ROW_H + 10;
+    }
+#ifdef DISP_CORNER_R
+    {   /* son satır alt köşelerin üstüne kaydırılabilsin */
+        lv_obj_t* pad = lv_obj_create(s_list_view);
+        lv_obj_remove_style_all(pad);
+        lv_obj_set_size(pad, 10, DISP_CORNER_R);
+        lv_obj_set_pos(pad, 0, y);
+    }
+#endif
 }
 
 /* ─── Detail view ──────────────────────────────────────────────────────────── */
@@ -310,6 +353,8 @@ static void show_detail(uint32_t uid)
         s_detail_view = lv_obj_create(s_screen);
         lv_obj_remove_style_all(s_detail_view);
         lv_obj_set_size(s_detail_view, lv_pct(100), lv_pct(100));
+        /* 2026-12-08 cam zemin idi; 2026-12-10 kullanıcı: "BLE bildirimine tıklayınca üst üste binen bildirimler oluyor" —
+         * buğulu zeminde arkadaki ekran ayrıntının altından görünüyordu. Apple uzun görünümü gibi opak siyah zemin. */
         lv_obj_set_style_bg_color(s_detail_view, lv_color_black(), 0);
         lv_obj_set_style_bg_opa(s_detail_view, LV_OPA_COVER, 0);
         lv_obj_add_flag(s_detail_view, LV_OBJ_FLAG_SCROLLABLE);
@@ -318,78 +363,82 @@ static void show_detail(uint32_t uid)
         lv_obj_clean(s_detail_view);
         lv_obj_clear_flag(s_detail_view, LV_OBJ_FLAG_HIDDEN);
     }
+    if (s_list_view) lv_obj_add_flag(s_list_view, LV_OBJ_FLAG_HIDDEN);
 
-    /* Back */
-    lv_obj_t* back = lv_label_create(s_detail_view);
-    lv_obj_set_style_text_color(back, lv_color_make(0x0A, 0x84, 0xFF), 0);
-    lv_obj_set_style_text_font(back, &lv_font_montserrat_20, 0);
-    lv_label_set_text(back, LV_SYMBOL_LEFT "  Back");
-    lv_obj_set_pos(back, 24, 14);
-    lv_obj_add_flag(back, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_set_ext_click_area(back, 28);
-    lv_obj_add_event_cb(back, detail_back_cb, LV_EVENT_CLICKED, NULL);
+    /* 2026-12-06 Apple HIG uzun görünüm: üstte uygulama renginde şerit (simge + ad + zaman; dokununca listeye döner),
+     * başlık (Headline), alt başlık, metin (Body, tamamı, kaydırılır), en altta tam genişlik Dismiss (≥ 44 pt). */
+    lv_obj_set_flex_flow(s_detail_view, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_align(s_detail_view, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_top(s_detail_view, 22, 0);
+    lv_obj_set_style_pad_bottom(s_detail_view, 70, 0);
+    lv_obj_set_style_pad_row(s_detail_view, 14, 0);
+    notif_vis_t vis; char vname[24]; notif_visual_get(n, &vis, vname, sizeof vname);
 
-    /* App icon */
-    const app_visual_t* vis = resolve_visual(n);
-    const char* icon_glyph = NULL;
-    uint8_t r=0x8E, g=0x8E, b=0x93;
-    if (vis) { icon_glyph = vis->icon; r=vis->cr; g=vis->cg; b=vis->cb; }
-    else     { category_fallback(n, &icon_glyph, &r, &g, &b); }
+    lv_obj_t* sash = lv_obj_create(s_detail_view);
+    lv_obj_remove_style_all(sash);
+    lv_obj_set_size(sash, 340, 84);
+    lv_obj_set_style_radius(sash, 42, 0);
+    lv_obj_set_style_bg_color(sash, lv_color_white(), 0);   /* 2026-12-08 cam kart (Apple) */
+    lv_obj_set_style_bg_opa(sash, 46, 0);
+    lv_obj_clear_flag(sash, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(sash, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(sash, detail_back_cb, LV_EVENT_CLICKED, NULL);
+    lv_obj_t* ic = notif_icon_create(sash, n, 60);
+    lv_obj_align(ic, LV_ALIGN_LEFT_MID, 12, 0);
+    lv_obj_t* an = lv_label_create(sash);
+    lv_obj_set_style_text_font(an, notif_font(NF_FOOTNOTE), 0);
+    lv_obj_set_style_text_color(an, lv_color_white(), 0);
+    lv_label_set_long_mode(an, LV_LABEL_LONG_DOT);
+    lv_obj_set_height(an, lv_font_get_line_height(lv_obj_get_style_text_font(an, 0)));   /* LONG_DOT yalnız sabit yükseklikte keser; yoksa satır kayıp alttakine biner */
+    lv_obj_set_width(an, 170);
+    lv_label_set_text(an, vis.name);
+    lv_obj_align(an, LV_ALIGN_LEFT_MID, 84, 0);
+    char when[12]; notif_fmt_age(n, when, sizeof when);
+    lv_obj_t* tm = lv_label_create(sash);
+    lv_obj_set_style_text_font(tm, notif_font(NF_FOOTNOTE), 0);
+    lv_obj_set_style_text_color(tm, lv_color_make(0xE0, 0xE0, 0xE5), 0);
+    lv_label_set_text(tm, when);
+    lv_obj_align(tm, LV_ALIGN_RIGHT_MID, -22, 0);
 
-    lv_obj_t* icon_bg = lv_obj_create(s_detail_view);
-    lv_obj_remove_style_all(icon_bg);
-    lv_obj_set_size(icon_bg, 80, 80);
-    lv_obj_align(icon_bg, LV_ALIGN_TOP_MID, 0, 56);
-    lv_obj_set_style_bg_color(icon_bg, lv_color_make(r, g, b), 0);
-    lv_obj_set_style_bg_opa(icon_bg, LV_OPA_COVER, 0);
-    lv_obj_set_style_radius(icon_bg, 18, 0);
-    lv_obj_clear_flag(icon_bg, (lv_obj_flag_t)(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE));
-
-    lv_obj_t* icon_lbl = lv_label_create(icon_bg);
-    lv_obj_set_style_text_font(icon_lbl, &lv_font_montserrat_40, 0);
-    lv_obj_set_style_text_color(icon_lbl, lv_color_white(), 0);
-    lv_label_set_text(icon_lbl, icon_glyph);
-    lv_obj_center(icon_lbl);
-
-    /* Title — Türkçe karakter destekli custom font (v1.4.71) */
     lv_obj_t* title = lv_label_create(s_detail_view);
-    lv_obj_set_style_text_font(title, &lv_font_montserrat_24, 0);
+    lv_obj_set_style_text_font(title, notif_font(NF_HEADLINE), 0);
     lv_obj_set_style_text_color(title, lv_color_white(), 0);
-    lv_obj_set_style_text_align(title, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_set_width(title, 360);
-    lv_label_set_text(title, n->title[0] ? n->title : "(no title)");
-    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 148);
+    lv_obj_set_width(title, 330);
+    lv_label_set_long_mode(title, LV_LABEL_LONG_WRAP);
+    lv_label_set_text(title, n->title[0] ? n->title : vis.name);
 
-    /* Subtitle (group) */
     if (n->subtitle[0]) {
         lv_obj_t* sub = lv_label_create(s_detail_view);
-        lv_obj_set_style_text_font(sub, &lv_font_montserrat_16, 0);
-        lv_obj_set_style_text_color(sub, lv_color_make(0x8E, 0x8E, 0x93), 0);
-        lv_obj_set_style_text_align(sub, LV_TEXT_ALIGN_CENTER, 0);
-        lv_obj_set_width(sub, 360);
+        lv_obj_set_style_text_font(sub, notif_font(NF_FOOTNOTE), 0);
+        lv_obj_set_style_text_color(sub, lv_color_make(0xA0, 0xA0, 0xA5), 0);
+        lv_obj_set_width(sub, 330);
+        lv_label_set_long_mode(sub, LV_LABEL_LONG_WRAP);
         lv_label_set_text(sub, n->subtitle);
-        lv_obj_align(sub, LV_ALIGN_TOP_MID, 0, 182);
     }
 
-    /* Message body */
     lv_obj_t* msg = lv_label_create(s_detail_view);
-    lv_obj_set_style_text_font(msg, &lv_font_montserrat_20, 0);
+    lv_obj_set_style_text_font(msg, notif_font(NF_BODY), 0);
     lv_obj_set_style_text_color(msg, lv_color_white(), 0);
-    lv_obj_set_width(msg, 360);
+    lv_obj_set_width(msg, 330);
     lv_label_set_long_mode(msg, LV_LABEL_LONG_WRAP);
-    lv_obj_set_style_text_align(msg, LV_TEXT_ALIGN_CENTER, 0);
-    lv_label_set_text(msg, n->message[0] ? n->message : "(no content)");
-    lv_obj_align(msg, LV_ALIGN_TOP_MID, 0, 220);
+    lv_label_set_text(msg, n->message[0] ? n->message : "");
 
-    /* Dismiss button */
-    lv_obj_t* dismiss = lv_label_create(s_detail_view);
-    lv_obj_set_style_text_color(dismiss, lv_color_make(0xFF, 0x3B, 0x30), 0);
-    lv_obj_set_style_text_font(dismiss, &lv_font_montserrat_22, 0);
-    lv_label_set_text(dismiss, "Dismiss");
-    lv_obj_align(dismiss, LV_ALIGN_BOTTOM_MID, 0, -36);
-    lv_obj_add_flag(dismiss, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_set_ext_click_area(dismiss, 28);
+    lv_obj_t* dismiss = lv_button_create(s_detail_view);
+    lv_obj_set_size(dismiss, 330, 88);
+    lv_obj_set_style_radius(dismiss, 44, 0);
+    lv_obj_set_style_bg_color(dismiss, lv_color_white(), 0);   /* 2026-12-08 cam düğme */
+    lv_obj_set_style_bg_opa(dismiss, 46, 0);
+    lv_obj_set_style_bg_opa(dismiss, 90, LV_STATE_PRESSED);
+    lv_obj_set_style_bg_grad_dir(dismiss, LV_GRAD_DIR_NONE, 0);
+    lv_obj_set_style_shadow_width(dismiss, 0, 0);
+    lv_obj_set_style_margin_top(dismiss, 14, 0);
     lv_obj_add_event_cb(dismiss, detail_dismiss_cb, LV_EVENT_CLICKED, NULL);
+    lv_obj_t* dl = lv_label_create(dismiss);
+    lv_obj_set_style_text_font(dl, notif_font(NF_BODY), 0);
+    lv_obj_set_style_text_color(dl, lv_color_white(), 0);
+    lv_label_set_text(dl, "Dismiss");
+    lv_obj_center(dl);
+    lv_obj_scroll_to_y(s_detail_view, 0, LV_ANIM_OFF);
 }
 
 static void hide_detail(void)
@@ -398,6 +447,7 @@ static void hide_detail(void)
     if (s_detail_view) {
         lv_obj_add_flag(s_detail_view, LV_OBJ_FLAG_HIDDEN);
     }
+    if (s_list_view) lv_obj_clear_flag(s_list_view, LV_OBJ_FLAG_HIDDEN);
 }
 
 /* ─── Store listener (called from BLE task — must lv_async_call) ──────────── */
@@ -409,6 +459,7 @@ static void async_refresh(void* /*arg*/)
         hide_detail();
     }
     rebuild_list();
+    notification_store_mark_all_read();   /* 2026-12-07: liste görünürken gelen de görüldü sayılır (Apple kırmızı nokta) */
 }
 
 static void store_listener(notif_event_type_t evt, uint32_t uid, void* /*user_data*/)
@@ -445,12 +496,15 @@ static void on_start(lv_obj_t* screen)
     /* Listener subscribe + initial render. v1.4.70: add_listener (multi). */
     notification_store_add_listener(store_listener, NULL);
     rebuild_list();
+    /* 2026-12-07 (Apple: kırmızı nokta okunmamış bildirim demek): Bildirim Merkezi açılınca hepsi okundu */
+    notification_store_mark_all_read();
 }
 
 static void on_resume(void)
 {
     /* BLE state değişmiş olabilir, listeyi tazele */
     rebuild_list();
+    notification_store_mark_all_read();
 }
 
 static void on_pause(void)  {}
@@ -475,3 +529,29 @@ static const app_interface_t s_iface = {
 };
 
 const app_interface_t* notifications_app_get_interface(void) { return &s_iface; }
+
+
+/* ─── 2026-12-05: bildirim merkezi perdesi için dış API ─────────────────────── */
+bool notifications_app_list_scrollable_at_top(void)
+{
+    if (!s_list_view) return true;
+    if (s_detail_view && !lv_obj_has_flag(s_detail_view, LV_OBJ_FLAG_HIDDEN)) return false;
+    return lv_obj_get_scroll_y(s_list_view) <= 0;
+}
+bool notifications_app_detail_open(void)
+{
+    return s_detail_view && !lv_obj_has_flag(s_detail_view, LV_OBJ_FLAG_HIDDEN);
+}
+void notifications_app_close_detail(void)
+{
+    if (notifications_app_detail_open()) hide_detail();
+}
+void notifications_app_open_detail(uint32_t uid)
+{
+    if (uid && notification_store_get(uid)) show_detail(uid);
+}
+bool notifications_app_list_can_scroll(void)
+{
+    if (!s_list_view) return false;
+    return lv_obj_get_scroll_y(s_list_view) > 0 || lv_obj_get_scroll_bottom(s_list_view) > 0;
+}

@@ -45,6 +45,12 @@ void ancs_service_on_notify_rx(uint16_t conn_handle, uint16_t attr_handle,
  * yazılır. iPhone bildirim listesinden kaldırır. */
 esp_err_t ancs_service_dismiss(uint32_t notification_uid);
 
+/* Bildirim eylemi: positive=true "Answer/Kabul", false "Decline/Reddet" (2026-12-06 çağrı ekranı). */
+esp_err_t ancs_service_perform(uint32_t notification_uid, bool positive);
+
+/* Teşhis: durum, tutamaçlar, istek kuyruğu (komut satırı `notif`). */
+void ancs_service_debug(char* out, size_t cap);
+
 #ifdef __cplusplus
 }
 #endif

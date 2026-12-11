@@ -19,9 +19,6 @@
  * Yanıtlar "[cmd]" önekiyle seriye yazılır (loglardan ayırt etmek için).
  * İleride aynı parser BLE characteristic'ine ve HTTP'ye bağlanacak —
  * taşıyıcıdan bağımsız çekirdek: command_service_exec().
- *
- * Şimdilik yalnızca LCD128 board varyantında etkin (AMOLED build'ı
- * değişmesin kuralı) — kararlılık kanıtlanınca ortaklaştırılır.
  */
 
 #include <esp_err.h>

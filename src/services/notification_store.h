@@ -61,6 +61,11 @@ typedef struct {
     bool               is_important;  /* ANCS EventFlags.Important bit */
     bool               has_positive_action; /* "Answer" gibi action var mı */
     bool               has_negative_action; /* "Decline" gibi action var mı */
+    int64_t            date;          /* bildirimin telefondaki zamanı (time_t, yerel); ANCS Date, yoksa geliş anı */
+    bool               pre_existing;  /* bağlanınca telefonun bildirim merkezinde zaten duran (yeni değil) */
+    bool               alert;         /* yeni ve sessiz değil: bant + titreşim gösterilecek */
+    bool               unread;        /* 2026-12-07: okunmamış (Apple kırmızı nokta). Depo yönetir: yeni + eski değil →
+                                       * true; MODIFY'da korunur; Bildirim Merkezi açılınca / ayrıntı görülünce false */
 } notification_entry_t;
 
 /* Max simultaneous notifications. Sentinel — boy by boy unlimited değil. */
@@ -99,6 +104,11 @@ void notification_store_clear(void);
  * Pointer kısa ömürlü; UI bir frame içinde kopyalayıp bitirsin. */
 size_t                          notification_store_count(void);
 const notification_entry_t*     notification_store_at(size_t idx);
+
+/* 2026-12-07 (Apple "Notifications Indicator"): okunmamış sayısı ve okundu işaretleme. */
+size_t notification_store_unread_count(void);
+void   notification_store_mark_all_read(void);
+void   notification_store_mark_read(uint32_t uid);
 
 /* UID ile spesifik notification al (örn. detail page açılırken). */
 const notification_entry_t*     notification_store_get(uint32_t uid);

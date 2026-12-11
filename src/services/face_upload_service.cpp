@@ -70,23 +70,26 @@ static bool ensure_store_space(size_t bytes_needed)
 static bool mount_store_fs(void)
 {
     if (s_fs_mounted) return true;
+    /* 2026-12-04 (performans): bölüm biçimlenmemişse her çağrıda yeniden denemek UI görevini ~200 ms
+     * kilitliyordu (kadran seçici her açıldığında takılma). Başarısızlık yeniden başlatmaya kadar hatırlanır. */
+    static bool s_mount_failed = false;
+    if (s_mount_failed) return false;
 
     esp_vfs_spiffs_conf_t conf = {};
     conf.base_path = "/spiffs";
     conf.partition_label = "assets";
     conf.max_files = 8;
-#ifdef BOARD_VARIANT_LCD128
+    /* 2026-12-06 NAR: saatte assets bölümü hiç biçimlenmemişti → yükleme 'storage full' (HTTP 500). Açılamayan
+     * bölümde kullanılabilir foto yok; biçimlendir (yalnız ilk kez, ~20-40 sn; telefon sayfası açılınca arka planda). */
     /* Yeni board'un assets partition'ı hiç formatlanmamış (mount -10025).
      * Bu kartta korunacak foto yok → ilk mount'ta formatla ki SPIFFS ve
      * Gallery çalışır hale gelsin. Fotoğraflar WiFi gelince yeniden yüklenir. */
     conf.format_if_mount_failed = true;
-#else
-    conf.format_if_mount_failed = false;  // never wipe user photos implicitly
-#endif
 
     esp_err_t err = esp_vfs_spiffs_register(&conf);
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "SPIFFS mount failed: %s", esp_err_to_name(err));
+        s_mount_failed = true;
         return false;
     }
 
@@ -598,3 +601,19 @@ esp_err_t face_upload_delete_slot(int slot)
     ESP_LOGI(TAG, "Deleted gallery slot %d, remaining=%d", slot, s_slot_count);
     return ESP_OK;
 }
+
+
+/* 2026-12-06: ortak telefon bağlantısı (card_paste_service) bu sayfayı ve yüklemeyi kendi şifreli AP'sinde sunar;
+ * eski açık "EmbedWatch" AP'si yerine. GET /photos = yükleme sayfası, POST /upload = mevcut işleyici. */
+esp_err_t face_upload_register_routes(httpd_handle_t h, face_upload_done_cb_t on_done)
+{
+    s_on_done = on_done;
+    static const httpd_uri_t pg = { .uri = "/photos", .method = HTTP_GET, .handler = root_get_handler, .user_ctx = NULL };
+    static const httpd_uri_t up = { .uri = "/upload", .method = HTTP_POST, .handler = upload_post_handler, .user_ctx = NULL };
+    esp_err_t e = httpd_register_uri_handler(h, &pg);
+    if (e == ESP_OK) e = httpd_register_uri_handler(h, &up);
+    return e;
+}
+
+/* 2026-12-06: depolamayı önceden hazırla (biçimlendirme gerekebilir) — telefon sayfası açılınca ayrı görevde */
+bool face_upload_prepare_store(void) { return mount_store_fs(); }

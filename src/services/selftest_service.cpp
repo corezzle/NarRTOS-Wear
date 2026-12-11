@@ -46,21 +46,6 @@ static const char* TAG = "Selftest";
 
 typedef struct { uint8_t addr; const char* name; } i2c_dev_t;
 
-#ifdef BOARD_VARIANT_LCD128
-static const char* const k_board = "LCD128 240x240";
-static const i2c_dev_t k_expect[] = {
-    { 0x15, "CST816S dokunmatik" },
-    { 0x6B, "QMI8658 IMU" },
-};
-#define HAS_PMIC        0
-#define HAS_RTC         0
-#define HAS_CODEC       0
-#define EXP_PSRAM_MB    2
-#define EXP_FLASH_MB    16
-#define TOUCH_ADDR      0x15
-#define TOUCH_NAME      "CST816S"
-#define DISPLAY_DESC    "GC9A01A 240x240 surucu baslatildi"
-#elif defined(BOARD_VARIANT_NAR)
 /* NAR-ESP32S3: 2.06 ile aynı çipler, RTC yok; 16 MB PSRAM + 32 MB flash */
 static const char* const k_board = "NAR-ESP32S3";
 static const i2c_dev_t k_expect[] = {
@@ -79,29 +64,6 @@ static const i2c_dev_t k_expect[] = {
 #define TOUCH_ADDR      I2C_ADDR_CST820
 #define TOUCH_NAME      "CST820"
 #define DISPLAY_DESC    "CO5300 410x502 surucu baslatildi"
-#else
-#ifdef DISPLAY_VARIANT_18INCH
-static const char* const k_board = "AMOLED 1.8";
-#define DISPLAY_DESC    "SH8601 368x448 surucu baslatildi"
-#else
-static const char* const k_board = "AMOLED 2.06";
-#define DISPLAY_DESC    "CO5300 410x502 surucu baslatildi"
-#endif
-static const i2c_dev_t k_expect[] = {
-    { 0x18, "ES8311 kodek" },
-    { 0x34, "AXP2101 PMIC" },
-    { 0x38, "FT3168 dokunmatik" },
-    { 0x40, "ES7210 mikrofon ADC" },
-    { 0x51, "PCF85063 RTC" },
-};
-#define HAS_PMIC        1
-#define HAS_RTC         1
-#define HAS_CODEC       1
-#define EXP_PSRAM_MB    8
-#define EXP_FLASH_MB    8
-#define TOUCH_ADDR      I2C_ADDR_FT3168
-#define TOUCH_NAME      "FT3168"
-#endif
 
 /* ─── Satırlar ─────────────────────────────────────────────────────────────── */
 
@@ -110,9 +72,7 @@ typedef enum { ST_WAIT, ST_PASS, ST_FAIL, ST_WARN, ST_SKIP, ST_ASK_OR_SKIP } st_
 typedef enum {
     R_MEM, R_I2C, R_PMIC, R_RAILS, R_POWER, R_TEMP, R_RTC, R_IMU, R_TOUCH,
     R_CODEC, R_MICADC, R_DISPLAY, R_SD,
-#ifdef BOARD_VARIANT_NAR
     R_INFO, R_I2CLVL, R_SPK, R_MICS, R_MOTOR, R_WIFI, R_LTE,   /* Session 46q: selftest_ext */
-#endif
     R_COUNT
 } row_id_t;
 
@@ -120,9 +80,7 @@ static const char* const k_row_name[R_COUNT] = {
     "PSRAM/Flash", "I2C hatti", "PMIC AXP2101", "Guc raylari", "USB / Pil",
     "Sicaklik", "RTC PCF85063", "IMU", "Dokunmatik cip", "Kodek ES8311", "Mik ADC ES7210",
     "Ekran", "SD kart",
-#ifdef BOARD_VARIANT_NAR
     "Kart bilgisi", "I2C hat seviyesi", "Hoparlor yolu", "Mikrofonlar", "Titresim motoru", "Wi-Fi", "GSM modulu",
-#endif
 };
 
 typedef struct { st_res_t res; char detail[104]; } row_t;
@@ -358,10 +316,8 @@ static void t_rails(void)
         set_row(R_RAILS, ST_FAIL, "ALDO2 (ekran) KAPALI");
     else if (!a1_on)
         set_row(R_RAILS, ST_FAIL, "ALDO1 (dokunmatik/RTC) KAPALI");
-#ifdef BOARD_VARIANT_NAR
     else if (!a4_on)
         set_row(R_RAILS, ST_FAIL, "ALDO4 (IMU VDD) KAPALI - I2C hatti kirpilir");
-#endif
     else
         set_row(R_RAILS, ST_PASS, "DCDC1 %d mV, ALDO1+ALDO2 acik", dc1_mv);
 }
@@ -563,17 +519,10 @@ static void t_touch_chip(void)
         set_row(R_TOUCH, ST_FAIL, "%s cevap yok (0x%02X) - flex kablo?", TOUCH_NAME, TOUCH_ADDR);
         return;
     }
-#if defined(BOARD_VARIANT_LCD128) || defined(BOARD_VARIANT_NAR)
     uint8_t chip = 0, fw = 0;
     rd(TOUCH_ADDR, 0xA7, &chip);
     rd(TOUCH_ADDR, 0xA9, &fw);
     set_row(R_TOUCH, ST_PASS, "%s cevap var (chip 0x%02X fw %u)", TOUCH_NAME, chip, fw);
-#else
-    uint8_t chip = 0, vendor = 0;
-    rd(TOUCH_ADDR, 0xA3, &chip);
-    rd(TOUCH_ADDR, 0xA8, &vendor);
-    set_row(R_TOUCH, ST_PASS, "FT3168 cevap var (chip 0x%02X vendor 0x%02X)", chip, vendor);
-#endif
 }
 
 #if HAS_CODEC
@@ -617,9 +566,7 @@ static void print_table(void)
     sp("===========================================\n\n");
 }
 
-#ifdef BOARD_VARIANT_NAR
 static void t_ext(void);
-#endif
 
 static void selftest_task(void* arg)
 {
@@ -655,25 +602,18 @@ static void selftest_task(void* arg)
     set_row(R_CODEC,  ST_SKIP, "bu kartta kodek yok");
     set_row(R_MICADC, ST_SKIP, "bu kartta mikrofon ADC yok");
 #endif
-#if defined(BOARD_VARIANT_LCD128) || defined(DISPLAY_VARIANT_18INCH)
-    set_row(R_DISPLAY, ST_PASS, DISPLAY_DESC);
-#else
     /* CO5300: sürücü kuruldu ama panel açılışta kimlik okumasına cevap verdi mi?
      * (co5300_init [panel-id]). Cevap yoksa "??": flex/konnektör/besleme şüphesi. */
     if (co5300_panel_responded()) set_row(R_DISPLAY, ST_PASS, "%s, panel kimlik verdi", DISPLAY_DESC);
     else set_row(R_DISPLAY, ST_ASK_OR_SKIP, "surucu kuruldu ama panel kimlik vermiyor (FF) - flex/konnektor?");
-#endif
     t_sd();
 
-#ifdef BOARD_VARIANT_NAR
     t_ext();
-#endif
 
     print_table();
     vTaskDelete(NULL);
 }
 
-#ifdef BOARD_VARIANT_NAR
 /* Ek testler (selftest_ext) — narrtos-board-selftest ile ortak kod. BLE satırı OS'ta yok:
  * NimBLE yığını OS'un kullanımında, ikinci bir tarayıcı açılmaz. Wi-Fi satırı OS'un
  * kendi servisinden (wifi_service_scan_bssids) okunur; servis kapalıysa ATLA. */
@@ -721,7 +661,6 @@ static void t_ext(void)
 
     set_row(R_LTE, from_stx(stx_lte(d, sizeof(d))), "%s", d);
 }
-#endif /* BOARD_VARIANT_NAR */
 
 esp_err_t selftest_service_start(void)
 {

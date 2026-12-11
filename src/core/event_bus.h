@@ -69,3 +69,7 @@ bool  event_bus_receive(QueueHandle_t queue, os_event_t* out_event, uint32_t tim
  *  ISR drop sayısı normal log basamayacağımız için kritik; publish drop log
  *  üretiyor ama health-check dump için yine de okunabilir. */
 void  event_bus_get_drop_stats(uint32_t* out_isr_drops, uint32_t* out_publish_drops);
+
+/** 2026-12-07 teşhis ([beat]): son okumadan beri herhangi bir abone kuyruğunda görülen en yüksek doluluk
+ *  (0..QUEUE_DEPTH). Okuyunca sıfırlanır. */
+uint32_t event_bus_take_max_fill(void);

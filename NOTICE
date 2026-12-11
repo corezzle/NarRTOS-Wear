@@ -12,3 +12,17 @@ distributed under the License is distributed on an "AS IS" BASIS,
 WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
+
+----------------------------------------------------------------------
+Third-party components
+----------------------------------------------------------------------
+
+lib/shine — Shine MP3 encoder, GNU Lesser General Public License (LGPL).
+  See lib/shine/COPYING. Used for voice memo recording. Its complete
+  source code is included in this repository.
+
+third_party/esp_lvgl_port — Espressif Systems, Apache License 2.0.
+  See third_party/esp_lvgl_port/LICENSE.
+
+third_party/noto-emoji — Google LLC, SIL Open Font License 1.1.
+  See third_party/noto-emoji/LICENSE.

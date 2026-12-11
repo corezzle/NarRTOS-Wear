@@ -78,7 +78,11 @@ static bool s_imu_available = false;
 #define REG_APEX_CONFIG0        0x25  // APEX (Pedometer/WOM) config
 #define REG_APEX_CONFIG1        0x26
 #define REG_WOM_CONFIG          0x27
-#define REG_FIFO_CONFIG1        0x28
+#define REG_FIFO_CONFIG1        0x28  // DS-000451 v1.0 s.61: bit1 FIFO_MODE (0 akış), bit0 FIFO_BYPASS (reset 1 = bypass)
+#define REG_FIFO_COUNTH         0x3D  // s.69: FIFO_COUNT[15:8] (INTF_CONFIG0 reset 0x30 → büyük endian, bayt)
+#define REG_FIFO_DATA           0x3F  // s.69: FIFO veri portu
+#define MREG1_FIFO_CONFIG5      0x01  // s.73: bit0 FIFO_ACCEL_EN, bit1 FIFO_GYRO_EN, reset 0x20
+#define MREG1_FDR_CONFIG        0x66  // s.23/§FDR_CONFIG: FDR_SEL 1001 = 4 paketten 1'i (sensörler kapalıyken yazılır)
 #define REG_WHO_AM_I            0x75
 
 // MREG1 (dolaylı erişim bankası 1)
@@ -92,7 +96,13 @@ static bool s_imu_available = false;
 // MREG1 adresleri (TDK inv_imu_regmap_rev_a.h ile doğrulandı — Session 46n)
 #define MREG1_INT_SOURCE6       0x2F  // bit7 FF, bit6 LOWG, bit5 STEP_DET, bit4 STEP_CNT_OFL, bit3 TILT → INT1
 #define MREG1_APEX_CONFIG2      0x44
-#define MREG1_APEX_CONFIG3      0x45
+#define MREG1_APEX_CONFIG3      0x45  // bit7:4 PED_AMP_TH_SEL (30 mg + 4 mg/adım), 3:0 PED_STEP_CNT_TH_SEL (sayıma başlamak için adım)
+#if defined(NAR_WRIST_RAISE) && NAR_WRIST_RAISE
+#define TILT_WAIT_SEL 0   /* bilek kaldırma: eğim anında bildirilir */
+#else
+#define TILT_WAIT_SEL 2   /* 4 s */
+#endif
+#define MREG1_APEX_CONFIG4      0x46  // bit7:5 PED_STEP_DET_TH_SEL, 4:2 PED_SB_TIMER_TH_SEL, 1:0 PED_HI_EN_TH_SEL
 #define MREG1_APEX_CONFIG5      0x47  // bit7:6 TILT_WAIT_TIME_SEL (0/2/4/6 s), 5:3 LOWG hist, 2:0 HIGHG hist
 #define MREG1_APEX_CONFIG9      0x48  // bit7:4 FF debounce, 3:1 SMD_SENSITIVITY_SEL, bit0 SENSITIVITY_MODE
 #define MREG1_APEX_CONFIG10     0x49  // bit7:3 LOWG_PEAK_TH_SEL, 2:0 LOWG_TIME_TH_SEL
@@ -196,8 +206,10 @@ static uint8_t            s_dmp_odr     = 0x02;    // APEX1_DMP_ODR_* (50 Hz nor
 static imu_apex_events_t  s_wake_ev;               // derin uykudan uyanışta yakalanan
 static bool               s_wake_ev_valid = false;
 
+volatile uint32_t g_isr_imu = 0;   /* 2026-12-05 kara kutu: kesme sayacı */
 static void IRAM_ATTR imu_int1_isr(void* arg)
 {
+    g_isr_imu++;
     /* INT1 kenarı: hangi olay olduğu görev bağlamında INT_STATUS2/3 okunarak anlaşılır
      * (I²C ISR'de yapılmaz). sensor_service icm42670_int_take() ile alır. */
     s_int_pending = true;
@@ -253,6 +265,12 @@ static esp_err_t dmp_resume(uint8_t keep_bits)
 }
 
 /* Olayları yönlendirme + APEX_CONFIG1 yazımı. s_apex_mask'a göre; DMP init'ten sonra çağrılır. */
+/* 2026-12-05: INT1'e yönlendirme maskesi. Uyanıkken tüm seçili olaylar; derin uyku öncesi IMU_SLEEP_WAKE_MASK
+ * (ör. yalnız düşme): her adımda ve her kol hareketinde (WOM) ESP'nin baştan açılması pili bitiriyordu.
+ * Özellikler (pedometre, WOM → DMP güç tasarrufu) açık kalır, yalnız kesmeye bağlanmaz. Uyanış = yeniden
+ * başlatma olduğu için değer kendiliğinden varsayılana döner. */
+static uint32_t s_route_mask = 0xFFFFFFFFu;
+
 static esp_err_t apply_apex(void)
 {
     uint8_t c1 = s_dmp_odr;
@@ -265,15 +283,15 @@ static esp_err_t apply_apex(void)
     /* Low-g'nin ayrı enable biti yok (rev 1.2); FF motoru + INT_SOURCE6 LOWG yönlendirmesi. */
     uint8_t src6 = 0;
     if (s_int_wired) {
-        if (s_apex_mask & IMU_APEX_PED)  src6 |= (1 << 5) | (1 << 4);
-        if (s_apex_mask & IMU_APEX_TILT) src6 |= (1 << 3);
-        if (s_apex_mask & IMU_APEX_FF)   src6 |= (1 << 7);
-        if (s_apex_mask & IMU_APEX_LOWG) src6 |= (1 << 6);
+        if (s_apex_mask & s_route_mask & IMU_APEX_PED)  src6 |= (1 << 5) | (1 << 4);
+        if (s_apex_mask & s_route_mask & IMU_APEX_TILT) src6 |= (1 << 3);
+        if (s_apex_mask & s_route_mask & IMU_APEX_FF)   src6 |= (1 << 7);
+        if (s_apex_mask & s_route_mask & IMU_APEX_LOWG) src6 |= (1 << 6);
     }
     ret = mreg1_write(MREG1_INT_SOURCE6, src6);
     uint8_t src1 = 0;
-    if (s_int_wired && (s_apex_mask & IMU_APEX_WOM)) src1 |= INT1_WOM_XYZ;
-    if (s_int_wired && (s_apex_mask & IMU_APEX_SMD)) src1 |= INT1_SMD;
+    if (s_int_wired && (s_apex_mask & s_route_mask & IMU_APEX_WOM)) src1 |= INT1_WOM_XYZ;
+    if (s_int_wired && (s_apex_mask & s_route_mask & IMU_APEX_SMD)) src1 |= INT1_SMD;
     if (ret == ESP_OK) ret = imc_wr(REG_INT_SOURCE1, src1);
     /* WOM_EN bit0: açık/kapalı; WOM_MODE bit1 (önceki örnekle karşılaştır) */
     if (ret == ESP_OK) ret = imc_wr(REG_WOM_CONFIG, (s_apex_mask & IMU_APEX_WOM) ? 0x03 : 0x00);
@@ -298,6 +316,86 @@ static esp_err_t apply_apex(void)
 
 // ─── icm42670_init ───────────────────────────────────────────────────────────
 
+#if defined(NAR_SLEEP_LOG) && NAR_SLEEP_LOG
+static bool s_fifo_ok = false;
+
+int icm42670_fifo_read(icm42670_fifo_sample_t* out, int max)
+{
+    if (!s_fifo_ok || !out || max <= 0) return -1;
+    uint8_t c[2];
+    if (imc_rd(REG_FIFO_COUNTH, c, 2) != ESP_OK) return -1;
+    int n = ((int)c[0] << 8) | c[1];
+    n -= n % 8;
+    if (n > max * 8) n = max * 8;
+    if (n <= 0) return 0;
+    static uint8_t buf[1088];
+    if (n > (int)sizeof buf) n = sizeof buf;
+    if (imc_rd(REG_FIFO_DATA, buf, (size_t)n) != ESP_OK) return -1;
+    int k = 0;
+    for (int i = 0; i + 8 <= n; i += 8) {
+        const uint8_t h = buf[i];
+        if (h & 0x80) break;              /* HEADER_MSG: FIFO boş */
+        if (!(h & 0x40)) continue;        /* HEADER_ACCEL yok */
+        out[k].x = (int16_t)((buf[i + 1] << 8) | buf[i + 2]);
+        out[k].y = (int16_t)((buf[i + 3] << 8) | buf[i + 4]);
+        out[k].z = (int16_t)((buf[i + 5] << 8) | buf[i + 6]);
+        out[k].temp = (int8_t)buf[i + 7];  /* °C = T/2 + 25 (DS-000451 §6.x, 8 bit) */
+        k++;
+    }
+    return k;
+}
+
+/* 2026-12-07 DADA patlaması: LP ↔ LN + FIFO seyreltmesi. Sıra TDK inv_imu_driver.c
+ * (github.com/tdk-invn-oss/motion.mcu.icm42670p.driver: inv_imu_enable_accel_low_noise_mode / _low_power_mode /
+ * inv_imu_configure_fifo_data_rate) örnek alınarak:
+ *  - LN'e geçiş: "Wait one accel ODR before switching to low noise mode" → önce LP saatini RC osilatöre al
+ *    (PWR_MGMT0 bit7 ACCEL_LP_CLK_SEL; bit konumu DS-000451'den DOĞRULANACAK), bir ODR (20 ms) bekle, LN yaz, 200 µs.
+ *  - LP'ye dönüş: LP yaz (RC saatiyle), 200 µs + bir ODR bekle ("Wait one accelerometer ODR before switching to the WU
+ *    OSC"), sonra bit7'yi temizle (açılıştaki LP + uyanma osilatörü ayarı).
+ *  - FDR_SEL: TDK sürücüsü sensörleri kapatmadan yazıyor; bu dosyadaki "sensörler kapalıyken yazılır" notu (DS s.23)
+ *    ile çelişebilir → saatte DOĞRULANACAK. workout_dada FIFO hızını ölçer: patlamada ~50/sn değilse patlama geçersiz
+ *    sayılır ve günlüğe yazılır. FDR, MCLK açıkken (LN) yazılır.
+ * ODR ve DMP ODR'ye dokunulmaz: TDK pedometre örneği ivme ODR = DMP ODR (50/50) kullanıyor; eşitlik korunur. */
+#define PWR_ACCEL_LP_CLK_RC     (1 << 7)
+static bool s_burst = false;
+
+bool icm42670_burst_active(void) { return s_burst; }
+
+esp_err_t icm42670_burst_ln(bool on)
+{
+    if (!s_imu_available || !s_fifo_ok) return ESP_ERR_NOT_SUPPORTED;
+    if (on == s_burst) return ESP_OK;
+    uint8_t pwr = 0;
+    esp_err_t ret = imc_rd(REG_PWR_MGMT0, &pwr, 1);
+    if (ret != ESP_OK) return ret;
+    const uint8_t keep = (uint8_t)(pwr & ~(0x03 | PWR_ACCEL_LP_CLK_RC | PWR_IDLE));   /* jiroskop bitleri korunur */
+    if (on) {
+        ret = imc_wr(REG_PWR_MGMT0, (uint8_t)(keep | PWR_ACCEL_LP_CLK_RC | PWR_ACCEL_MODE_LP));
+        vTaskDelay(pdMS_TO_TICKS(20));                         /* bir ODR (50 Hz) */
+        if (ret == ESP_OK) ret = imc_wr(REG_PWR_MGMT0, (uint8_t)(keep | PWR_ACCEL_LP_CLK_RC | PWR_ACCEL_MODE_LN));
+        esp_rom_delay_us(200);
+        if (ret == ESP_OK) ret = mreg1_write(MREG1_FDR_CONFIG, 0x00);   /* seyreltme yok: FIFO = ODR = 50 Hz */
+        if (ret == ESP_OK) { s_burst = true; return ESP_OK; }
+        /* yarım kaldıysa açılış ayarına dön */
+        ESP_LOGW(TAG, "DADA patlamasi acilamadi (0x%x), LP'ye donuluyor", ret);
+        mreg1_write(MREG1_FDR_CONFIG, 0x08);
+        imc_wr(REG_PWR_MGMT0, (uint8_t)(keep | PWR_ACCEL_MODE_LP));
+        return ret;
+    }
+    ret = mreg1_write(MREG1_FDR_CONFIG, 0x08);                 /* 1/2 → 25 Hz (açılıştaki değer) */
+    esp_err_t r2 = imc_wr(REG_PWR_MGMT0, (uint8_t)(keep | PWR_ACCEL_LP_CLK_RC | PWR_ACCEL_MODE_LP));
+    esp_rom_delay_us(200);
+    vTaskDelay(pdMS_TO_TICKS(20));                             /* bir ODR, sonra uyanma osilatörü */
+    if (r2 == ESP_OK) r2 = imc_wr(REG_PWR_MGMT0, (uint8_t)(keep | PWR_ACCEL_MODE_LP));
+    if (r2 == ESP_OK) s_burst = false;                         /* LP yazılamadıysa açık kalır: sonraki çağrı yeniden dener */
+    if (ret != ESP_OK || r2 != ESP_OK) ESP_LOGW(TAG, "DADA patlamasi kapatma hatasi (FDR 0x%x, PWR 0x%x)", ret, r2);
+    return ret != ESP_OK ? ret : r2;
+}
+#else
+esp_err_t icm42670_burst_ln(bool on) { (void)on; return ESP_ERR_NOT_SUPPORTED; }
+bool      icm42670_burst_active(void) { return false; }
+#endif
+
 esp_err_t icm42670_init(void)
 {
     ESP_LOGI(TAG, "Initializing ICM-42670-P...");
@@ -317,6 +415,13 @@ esp_err_t icm42670_init(void)
 
     s_int_wired = (PIN_IMU_INT1 >= 0);
     if (s_apex_mask == 0) s_apex_mask = IMU_APEX_PED | (s_int_wired ? IMU_APEX_WOM : 0);
+#if defined(IMU_FALL_DETECT) && IMU_FALL_DETECT
+    /* 2026-12-04: düşme algılama açılışta kendiliğinden açık (kesme hattı bağlıysa) */
+    if (s_int_wired) s_apex_mask |= IMU_APEX_FF;
+#endif
+#if defined(NAR_WRIST_RAISE) && NAR_WRIST_RAISE
+    if (s_int_wired) s_apex_mask |= IMU_APEX_TILT;   /* bilek kaldırma tetiği (yön kontrolü power_service'te) */
+#endif
 
     /* 2026-11-04: Derin uykudan uyanış (NAR, INT1 → GPIO21). Çip uyku boyunca çalışıyordu
      * (icm42670_arm_for_sleep): önce uyandıran olayı INT_STATUS2/3'ten al (soft reset silerdi),
@@ -355,8 +460,22 @@ esp_err_t icm42670_init(void)
         }
     }
 
-    // Accel: Low Power mode, 50Hz ODR, ±4g FSR
-    // ACCEL_CONFIG0[6:5] = FSR 01 (±4g), [3:0] = ODR 1010 (50Hz)
+    // Accel: Low Power mode, 50Hz ODR. ACCEL_CONFIG0[6:5] = FS kodu 01, [3:0] = ODR 1010 (50Hz).
+    // 2026-11-22: FS kodu 01 bu yongada ±8 g (4096 LSB/g); eski yorum ±4 g diyordu. Durağan kartta 8192'ye
+    // bölünce |a| = 0,50 g çıkıyordu (Corezzle Bench imu testi). Yonga ayarı (ve APEX/DMP) değiştirilmedi,
+    // yalnız icm42670_read() içindeki ölçek 4096'ya düzeltildi.
+#if defined(NAR_SLEEP_LOG) && NAR_SLEEP_LOG
+    /* 2026-12-05 uyku kaydı: ivme FIFO'su. Soğuk açılışta sensörler henüz kapalıyken (FDR_SEL kuralı) yazılır.
+     * APEX açık → FIFO 1 KB (DS-000451 §FIFO); paket 1 = 8 bayt (başlık + ivme XYZ + 8 bit sıcaklık);
+     * ivme 50 Hz / 4 = 12,5 Hz → 128 paket ≈ 10 sn. */
+    if (!warm) {
+        esp_err_t fe = mreg1_write(MREG1_FDR_CONFIG, 0x08);   /* 2026-12-05: 1/2 → 25 Hz (düşme v2: çarpma tepesi) */
+        if (fe == ESP_OK) fe = mreg1_write(MREG1_FIFO_CONFIG5, 0x21);
+        if (fe == ESP_OK) fe = imc_wr(REG_FIFO_CONFIG1, 0x00);
+        s_fifo_ok = (fe == ESP_OK);
+        ESP_LOGI(TAG, "FIFO: ivme 25 Hz, akis kipi %s", s_fifo_ok ? "hazir" : "KURULAMADI");
+    }
+#endif
     ret = imc_wr(REG_ACCEL_CONFIG0, (0x01 << 5) | 0x0A);
     // PWR_MGMT0: Accel LP mode aktif, Gyro kapalı
     if (ret == ESP_OK) ret = imc_wr(REG_PWR_MGMT0, PWR_ACCEL_MODE_LP | PWR_GYRO_MODE_OFF);
@@ -391,9 +510,15 @@ esp_err_t icm42670_init(void)
          * high-g 2500 mg (hist 156), 1'er örnek, FF 10-204 cm, debounce 2000 ms, tilt bekleme 4 s. */
         esp_err_t pr = mreg1_write(MREG1_APEX_CONFIG10, (uint8_t)((17 << 3) | 0));   // low-g 563 mg, 1 örnek
         if (pr == ESP_OK) pr = mreg1_write(MREG1_APEX_CONFIG11, (uint8_t)((9 << 3) | 0));   // high-g 2500 mg, 1 örnek
-        if (pr == ESP_OK) pr = mreg1_write(MREG1_APEX_CONFIG5,  (uint8_t)((2 << 6) | (4 << 3) | 4)); // tilt 4 s, hist 156/156 mg
+        if (pr == ESP_OK) pr = mreg1_write(MREG1_APEX_CONFIG5,  (uint8_t)((TILT_WAIT_SEL << 6) | (4 << 3) | 4)); // tilt bekleme (0/2/4/6 s), hist 156/156 mg
         if (pr == ESP_OK) pr = mreg1_write(MREG1_APEX_CONFIG12, (uint8_t)((5 << 4) | 0));   // FF 10..204 cm
         if (pr == ESP_OK) pr = mreg1_rmw(MREG1_APEX_CONFIG9, 0xF0, (uint8_t)(7 << 4));      // FF debounce 2000 ms
+#if defined(PED_AMP_SEL) && defined(PED_CNT_TH)
+        /* 2026-12-05: bilekte kol hareketleri adım sayılıyordu (fabrika: genlik 62 mg, 5 adımda sayım başlar).
+         * Genlik eşiği ve "art arda N adım olmadan sayma" eşiği yükseltilir; tamponlanan adımlar sayım
+         * başlayınca eklenir, yani gerçek yürüyüşte kayıp olmaz. */
+        if (pr == ESP_OK) pr = mreg1_write(MREG1_APEX_CONFIG3, (uint8_t)(((PED_AMP_SEL) << 4) | ((PED_CNT_TH) & 0x0F)));
+#endif
         if (pr != ESP_OK) ESP_LOGW(TAG, "APEX dusme/low-g esikleri yazilamadi (0x%x)", pr);
         else ESP_LOGI(TAG, "APEX esikleri (TDK): low-g 563 mg, high-g 2500 mg, FF 10-204 cm, debounce 2 s");
     }
@@ -439,8 +564,8 @@ esp_err_t icm42670_read(icm42670_data_t* out)
     // Sıcaklık (ham)
     out->temp_raw = (int16_t)((raw[0] << 8) | raw[1]);
 
-    // Akselerometre — ±4g, sensitivity = 8192 LSB/g
-    const float ACCEL_SENS = 8192.0f;
+    // Akselerometre — FS kodu 01 = ±8 g, 4096 LSB/g
+    const float ACCEL_SENS = 4096.0f;   /* FS kodu 01 = ±8 g → 4096 LSB/g (bkz. ACCEL_CONFIG0 yazımı) */
     out->accel_x = (float)((int16_t)((raw[2]  << 8) | raw[3]))  / ACCEL_SENS;
     out->accel_y = (float)((int16_t)((raw[4]  << 8) | raw[5]))  / ACCEL_SENS;
     out->accel_z = (float)((int16_t)((raw[6]  << 8) | raw[7]))  / ACCEL_SENS;
@@ -570,6 +695,18 @@ esp_err_t icm42670_set_ff_duration(uint8_t min_sel, uint8_t max_sel)
 {
     return mreg1_write(MREG1_APEX_CONFIG12, (uint8_t)((max_sel << 4) | (min_sel & 0x0F)));
 }
+esp_err_t icm42670_set_ped(uint8_t amp_sel, uint8_t cnt_th)
+{
+    return mreg1_write(MREG1_APEX_CONFIG3, (uint8_t)(((amp_sel & 0x0F) << 4) | (cnt_th & 0x0F)));
+}
+esp_err_t icm42670_get_ped(uint8_t* amp_sel, uint8_t* cnt_th)
+{
+    uint8_t v = 0;
+    esp_err_t e = mreg1_read(MREG1_APEX_CONFIG3, &v);
+    if (amp_sel) *amp_sel = v >> 4;
+    if (cnt_th)  *cnt_th  = v & 0x0F;
+    return e;
+}
 esp_err_t icm42670_set_lowg(uint8_t peak_sel, uint8_t time_sel)
 {
     return mreg1_write(MREG1_APEX_CONFIG10, (uint8_t)((peak_sel << 3) | (time_sel & 0x07)));
@@ -578,9 +715,13 @@ esp_err_t icm42670_set_lowg(uint8_t peak_sel, uint8_t time_sel)
 esp_err_t icm42670_arm_for_sleep(void)
 {
     if (!s_imu_available || !s_int_wired) return ESP_ERR_NOT_SUPPORTED;
+    if (icm42670_burst_active()) icm42670_burst_ln(false);   /* 2026-12-07: DADA patlaması LN'de uykuya girmesin */
     /* Accel LP 25 Hz (ODR kodu 1011), DMP 25 Hz; APEX seçimi aynen kalır, WOM açık. */
     esp_err_t ret = imc_wr(REG_ACCEL_CONFIG0, (0x01 << 5) | 0x0B);
     s_dmp_odr = APEX1_DMP_ODR_25HZ;
+#ifdef IMU_SLEEP_WAKE_MASK
+    s_route_mask = (uint32_t)(IMU_SLEEP_WAKE_MASK);
+#endif
     if (ret == ESP_OK) ret = apply_apex();
     if (ret == ESP_OK) ret = icm42670_int1_config(true);
     /* Bekleyen status'u temizle; yoksa latched INT1 düşük kalır ve hemen uyanılır. */
@@ -588,8 +729,8 @@ esp_err_t icm42670_arm_for_sleep(void)
     if (ret == ESP_OK) ret = icm42670_apex_events(&ev);
     s_int_pending = false;
     if (ret == ESP_OK)
-        ESP_LOGI(TAG, "uyku icin kuruldu: accel LP 25 Hz, APEX 0x%02lX, INT1 latched (GPIO%d=%d)",
-                 (unsigned long)s_apex_mask, PIN_IMU_INT1, icm42670_int_level());
+        ESP_LOGI(TAG, "uyku icin kuruldu: accel LP 25 Hz, APEX 0x%02lX, uyandiran 0x%02lX, INT1 latched (GPIO%d=%d)",
+                 (unsigned long)s_apex_mask, (unsigned long)(s_apex_mask & s_route_mask), PIN_IMU_INT1, icm42670_int_level());
     return ret;
 }
 
@@ -636,6 +777,7 @@ esp_err_t icm42670_suspend(void)
      * Wake sonrası icm42670_init() yeniden çağrılır (axp2101_init gibi);
      * soft-reset + ACCEL LP + APEX yeniden kurulur, step counter sıfırlanır.
      * (Adım sayısı NVS'te zaten kalıcı; `step_counter_app` boot'ta restore eder.) */
+    if (icm42670_burst_active()) icm42670_burst_ln(false);   /* 2026-12-07: FIFO seyreltmesi açılış değerine */
     esp_err_t ret = imc_wr(REG_PWR_MGMT0, PWR_ACCEL_MODE_OFF | PWR_GYRO_MODE_OFF);
     if (ret == ESP_OK) {
         ESP_LOGI(TAG, "IMU suspended (Accel+Gyro OFF, ~3.5µA)");

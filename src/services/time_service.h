@@ -22,3 +22,7 @@ bool time_service_is_ntp_synced(void);
  * epoch korunur; uyandığında time_service_init NVS'ten kurtarır.
  * Yıl < 2025 ise (compile fallback'i) NVS'i kirletmemek için kaydetmez. */
 void time_service_save_to_nvs(void);
+
+/** iPhone Current Time Service'ten gelen yerel saat (Bluetooth). Sistem saati + RTC + NVS. */
+struct tm;
+void time_service_set_from_phone(const struct tm* local);

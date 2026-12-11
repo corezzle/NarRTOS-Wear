@@ -3,6 +3,8 @@
 mic_raw.py: `mic raw` ikili akışını okur, WAV yazar (48 kHz, 16/24 bit, mono).
 
 Kullanım: python3 tools/mic_raw.py <dosya.wav> [sn=30] [kanal=3] [bit=24] [varyant=0]
+kanal iki haneli (ör. 13) = iki mikrofon aynı anda (2026-11-23); <dosya>_k1.wav ve <dosya>_k3.wav yazılır,
+her biri ayrı ayrı -1 dBFS tepeye çekilir (ham tepe ve kazanç satırda yazar).
 
 Çerçeve: "NARA" + seq(u32) + len(u16) + tasma(u16) + toplam(u32) + veri. Sıra atlarsa eksik
 çerçeve sessizlikle doldurulur, sayısı yazılır. Baştaki 1 sn açılış patlaması diye atılır (MIC_BASTAN_KES).
@@ -25,18 +27,29 @@ def main():
     if not ports: print("USB portu yok"); sys.exit(2)
     p = serial.Serial(); p.port = ports[0]; p.baudrate = 115200; p.timeout = 0.05; p.dtr = False; p.rts = False; p.open()
     buf = b""; t0 = time.time(); alive = False
-    while time.time() - t0 < 25:
+    # MIC_ACIK=1 (2026-11-23): kart zaten açık ve boşta (önceki kayıttan sonra); açılış satırları beklenmez.
+    acik = os.environ.get("MIC_ACIK") == "1"
+    while not acik and time.time() - t0 < 25:
         buf += p.read(8192)
         if b"CmdSvc" in buf: alive = True; break
-    if not alive: print("kart açılmadı"); sys.exit(2)
+    if not alive and not acik: print("kart açılmadı"); sys.exit(2)
+    if acik:   # kart açılıyor olabilir (2026-11-23: açılış metni akışa karıştı); 3 sn sessizlik gelene kadar bekle, en çok 45 sn
+        t0 = time.time(); sus = time.time()
+        while time.time() - t0 < 45 and time.time() - sus < 3:
+            d = p.read(65536)
+            if d: buf += d; sus = time.time()
     print(f"UYGULAMA AYAKTA ({time.strftime('%H:%M:%S')})", flush=True)
     # Açılış testi aynı USB hattına metin basar, çerçeveleri bozar: bitmesini bekle.
-    bekle = float(os.environ.get("MIC_BEKLE", "45")); t0 = time.time(); acilis = b""; son = None
+    bekle = 0.0 if acik else float(os.environ.get("MIC_BEKLE", "45")); t0 = time.time(); acilis = b""; son = None
     while time.time() - t0 < bekle:
         acilis += p.read(65536)
         if son is None and b"CHECKLIST" in acilis: son = time.time()
         if son and time.time() - son > 4: break
     print(f"açılış testi {'bitti' if son else 'görülmedi'} ({time.time() - t0:.0f} sn)", flush=True)
+    # 2026-11-14: ES7210 I2C'de yoksa kayıt tamamen 0 gelir; dosya üretmeden çık.
+    for l in acilis.decode("latin1").splitlines():
+        if "Mik ADC ES7210" in l and "cevap yok" in l:
+            print("ES7210 CEVAP VERMIYOR (I2C): kayıt alınmadı. Kartı çıkarıp takın.", flush=True); p.close(); sys.exit(4)
     # MIC_KOMUT: "mic raw" (varsayılan) ya da "mic nabiz" (kartta analiz + akış); MIC_EK: komut sonuna eklenen bayraklar (ör. "usb")
     komut = os.environ.get("MIC_KOMUT", "mic raw"); ek = os.environ.get("MIC_EK", "")
     p.reset_input_buffer(); p.write(f"{komut} {sec} {ch} {bits} {var} {ek}".strip().encode() + b"\r\n")
@@ -59,6 +72,8 @@ def main():
     p.close()
 
     w = 3 if bits == 24 else 2
+    kanallar = [ch // 10, ch % 10] if ch >= 11 else [ch]
+    nk = len(kanallar)
     pcm = bytearray(); i = 0; beklenen = 0; kayip = bozuk = cerceve = tasma = 0; ilk = True; yer = []; metinler = []
     while True:
         i = raw.find(b"NARA", i)
@@ -77,11 +92,11 @@ def main():
             kayip += seq - beklenen; pcm += bytes(960 * (seq - beklenen))
             yer.append(f"{beklenen * 320 / FS:.2f}s/{seq - beklenen}")
         pcm += v; beklenen = seq + 1; tasma = ov; cerceve += 1; i += 16 + ln
-    n = len(pcm) // w
+    n = len(pcm) // (w * nk)
     metin = [l for l in raw[-400:].decode("latin1").splitlines() if "raw bitti" in l or "ERR" in l]
     # Kart analiz satırları (mic nabiz): akışın içine karışmış metinlerden ayıkla
     for l in raw.decode("latin1").splitlines():
-        for k in ("[mic] nabiz", "[mic] pencereler", "[mic] SD kayit", "[mic] bellek"):
+        for k in ("[mic] nabiz", "[mic] pencereler", "[mic] SD kayit", "[mic] bellek", "[mic] I2S", "[mic] okuyucu", "[mic] raw "):
             if k in l: print("cihaz:", l[l.find("[mic]"):].strip()[:200], flush=True); break
     print(f"çerçeve {cerceve}, kayıp {kayip}, bozuk {bozuk}, tampon taşması {tasma}, örnek {n} ({n / FS:.1f} sn), bitti={bitti}", flush=True)
     for m in metinler: print("bozan metin:", m, flush=True)
@@ -90,10 +105,14 @@ def main():
     if n < sec * FS / 2: print("kayıt yarım kaldı"); sys.exit(3)
 
     kes = int(float(os.environ.get("MIC_BASTAN_KES", "1.0")) * FS)
-    if w == 2: vals = list(struct.unpack(f"<{n}h", bytes(pcm[:n * 2])))
-    else: vals = [int.from_bytes(pcm[k * 3:k * 3 + 3], "little", signed=True) for k in range(n)]
-    vals = vals[kes:]
     tam = 2 ** (bits - 1) - 1
+    for j, kn in enumerate(kanallar):
+        if w == 2: vals = list(struct.unpack(f"<{n * nk}h", bytes(pcm[:n * nk * 2])))[j::nk]
+        else: vals = [int.from_bytes(pcm[(k * nk + j) * 3:(k * nk + j) * 3 + 3], "little", signed=True) for k in range(n)]
+        vals = vals[kes:]
+        yaz(path if nk == 1 else path[:-4] + f"_k{kn}.wav", vals, w, tam)
+
+def yaz(path, vals, w, tam):
     ham = max(abs(v) for v in vals)
     doygun = sum(1 for v in vals if abs(v) >= tam * 0.999)
     # 20 Hz DC süzgeci

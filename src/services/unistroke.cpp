@@ -9,6 +9,7 @@
  * yönünde çizerseniz ters yönde çizenle eşleşmez; templates burada saat
  * yönünü beklediği için kullanıcı aynı yönde çizmeli.
  */
+#include <esp_attr.h>
 #include "unistroke.h"
 #include <math.h>
 #include <string.h>
@@ -41,7 +42,7 @@ typedef struct {
     float   pts[N_POINTS * 2];  /* [x0,y0,x1,y1,...], normalize edilmiş */
 } template_t;
 
-static template_t s_templates[MAX_TEMPLATES];
+EXT_RAM_BSS_ATTR static template_t s_templates[MAX_TEMPLATES];   /* 2026-12-06: 20,8 KB PSRAM'e (Wi-Fi için iç RAM) */
 static int        s_tmpl_count = 0;
 static bool       s_tmpl_ready = false;
 

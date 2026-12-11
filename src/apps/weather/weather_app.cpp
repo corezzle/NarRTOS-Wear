@@ -122,18 +122,10 @@ static void update_ui_from_snapshot(void)
     // Sıcaklık
     if (s_lbl_temp) {
         if (ok) {
-#ifdef BOARD_VARIANT_LCD128
-            snprintf(buf, sizeof(buf), "%d°", rnd_int(d.temperature));   /* Session 41: tek etiket */
-#else
             snprintf(buf, sizeof(buf), "%d", rnd_int(d.temperature));
-#endif
             lv_label_set_text(s_lbl_temp, buf);
         } else {
-#ifdef BOARD_VARIANT_LCD128
-            lv_label_set_text(s_lbl_temp, "--°");
-#else
             lv_label_set_text(s_lbl_temp, "--");
-#endif
         }
         /* DİNAMİK CENTERING TAMAMEN KALDIRILDI.
          *
@@ -158,7 +150,7 @@ static void update_ui_from_snapshot(void)
     // Açıklama
     if (s_lbl_desc) {
         if (ok) lv_label_set_text(s_lbl_desc, weather_desc_from_wmo(d.wmo_code, d.is_night));
-        else    lv_label_set_text(s_lbl_desc, "Loading...");
+        else    lv_label_set_text(s_lbl_desc, "No weather data");   /* 2026-12-09: kaynak yalnız BLE; veri yoksa sonsuz "Loading..." kalıyordu */
     }
 
     // High / Low
@@ -277,29 +269,16 @@ static lv_obj_t* make_ring(lv_obj_t* parent, int x, int y, int size,
     lv_obj_t* v = lv_label_create(c);
     lv_obj_remove_style_all(v);
     lv_label_set_long_mode(v, LV_LABEL_LONG_CLIP);
-#ifdef BOARD_VARIANT_LCD128
-    lv_obj_set_size(v, 44, 18);
-#else
     lv_obj_set_size(v, 70, 32);
-#endif
     lv_obj_set_style_text_align(v, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_color(v, lv_color_white(), 0);
-#ifdef BOARD_VARIANT_LCD128
-    lv_obj_set_style_text_font(v, &lv_font_montserrat_14, 0);
-#else
     lv_obj_set_style_text_font(v, &lv_font_montserrat_28, 0);
-#endif
     lv_obj_set_style_bg_color(v, lv_color_make(0x03, 0x0A, 0x1F), 0);
     lv_obj_set_style_bg_opa(v, LV_OPA_COVER, 0);
     lv_obj_set_style_pad_all(v, 0, 0);
     /* Even-aligned position: ring container içinde TOP_MID mantığı. */
-#ifdef BOARD_VARIANT_LCD128
-    int v_x = (size - 44) / 2;
-    int v_y = (size / 2) - 9;
-#else
     int v_x = (size - 70) / 2;
     int v_y = (size / 2) - 22;
-#endif
     if (v_x & 1) v_x--;        /* even */
     if (v_y & 1) v_y--;
     lv_obj_set_pos(v, v_x, v_y);
@@ -350,28 +329,18 @@ static void make_wind_compass(lv_obj_t* parent, int x, int y, int size)
         lv_label_set_text(l, s);
         lv_obj_set_pos(l, cx + dx - 4, cy + dy - 6);
     };
-#ifndef BOARD_VARIANT_LCD128
     /* 54px halkada yön harfleri değer/ok/birimle çakışıyor — LCD'de yok. */
     int r = size / 2 - 10;
     add_dir("N", 0,  -r);
     add_dir("E", r,   0);
     add_dir("S", 0,   r);
     add_dir("W", -r,  0);
-#else
-    (void)add_dir;
-#endif
 
     s_wind_arrow = lv_label_create(c);
     lv_obj_set_style_text_color(s_wind_arrow, lv_color_make(0x4F, 0xC3, 0xF7), 0);
-#ifdef BOARD_VARIANT_LCD128
-    lv_obj_set_style_text_font(s_wind_arrow, &lv_font_montserrat_12, 0);
-    lv_label_set_text(s_wind_arrow, LV_SYMBOL_UP);
-    lv_obj_set_pos(s_wind_arrow, cx - 4, cy - 20);
-#else
     lv_obj_set_style_text_font(s_wind_arrow, &lv_font_montserrat_16, 0);
     lv_label_set_text(s_wind_arrow, LV_SYMBOL_UP);
     lv_obj_set_pos(s_wind_arrow, cx - 5, cy - 30);
-#endif
     lv_obj_set_style_transform_pivot_x(s_wind_arrow, 5, 0);
     lv_obj_set_style_transform_pivot_y(s_wind_arrow, 8, 0);
 
@@ -381,28 +350,15 @@ static void make_wind_compass(lv_obj_t* parent, int x, int y, int size)
     s_lbl_wind = lv_label_create(c);
     lv_obj_remove_style_all(s_lbl_wind);
     lv_label_set_long_mode(s_lbl_wind, LV_LABEL_LONG_CLIP);
-#ifdef BOARD_VARIANT_LCD128
-    lv_obj_set_size(s_lbl_wind, 40, 16);
-#else
     lv_obj_set_size(s_lbl_wind, 60, 28);
-#endif
     lv_obj_set_style_text_align(s_lbl_wind, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_color(s_lbl_wind, lv_color_white(), 0);
-#ifdef BOARD_VARIANT_LCD128
-    lv_obj_set_style_text_font(s_lbl_wind, &lv_font_montserrat_12, 0);
-#else
     lv_obj_set_style_text_font(s_lbl_wind, &lv_font_montserrat_24, 0);
-#endif
     lv_obj_set_style_bg_color(s_lbl_wind, lv_color_make(0x03, 0x0A, 0x1F), 0);
     lv_obj_set_style_bg_opa(s_lbl_wind, LV_OPA_COVER, 0);
     lv_obj_set_style_pad_all(s_lbl_wind, 0, 0);
-#ifdef BOARD_VARIANT_LCD128
-    int w_x = (size - 40) / 2;
-    int w_y = (size / 2) - 3;
-#else
     int w_x = (size - 60) / 2;
     int w_y = (size / 2) - 8;
-#endif
     if (w_x & 1) w_x--;
     if (w_y & 1) w_y--;
     lv_obj_set_pos(s_lbl_wind, w_x, w_y);
@@ -411,11 +367,7 @@ static void make_wind_compass(lv_obj_t* parent, int x, int y, int size)
     lv_obj_t* unit = lv_label_create(c);
     lv_obj_set_style_text_color(unit, lv_color_make(0xAA, 0xAA, 0xAA), 0);
     lv_obj_set_style_text_font(unit, &lv_font_montserrat_12, 0);
-#ifdef BOARD_VARIANT_LCD128
-    lv_obj_align(unit, LV_ALIGN_TOP_MID, 0, (size / 2) + 12);
-#else
     lv_obj_align(unit, LV_ALIGN_TOP_MID, 0, (size / 2) + 22);
-#endif
     lv_label_set_text(unit, "km/h");
 }
 
@@ -437,32 +389,15 @@ static void build_dynamic_text_labels(lv_obj_t* screen)
     s_lbl_city = lv_label_create(screen);
     lv_obj_remove_style_all(s_lbl_city);
     lv_label_set_long_mode(s_lbl_city, LV_LABEL_LONG_CLIP);
-#ifdef BOARD_VARIANT_LCD128
-    lv_obj_set_size(s_lbl_city, 200, 20);
-    /* Session 41: liste ikonu yok — şehir adına dokununca şehir listesi açılır */
-    lv_obj_add_flag(s_lbl_city, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_set_ext_click_area(s_lbl_city, 12);
-    lv_obj_add_event_cb(s_lbl_city, listicon_click_cb, LV_EVENT_CLICKED, NULL);
-#else
     lv_obj_set_size(s_lbl_city, 360, 32);
-#endif
     lv_obj_set_style_text_align(s_lbl_city, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_color(s_lbl_city, lv_color_white(), 0);
-#ifdef BOARD_VARIANT_LCD128
-    lv_obj_set_style_text_font(s_lbl_city, &lv_font_montserrat_16, 0);
-#else
     lv_obj_set_style_text_font(s_lbl_city, &lv_font_montserrat_22, 0);
-#endif
     lv_obj_set_style_bg_color(s_lbl_city, lbl_bg, 0);
     lv_obj_set_style_bg_opa(s_lbl_city, LV_OPA_COVER, 0);
     lv_obj_set_style_pad_all(s_lbl_city, 0, 0);
-#ifdef BOARD_VARIANT_LCD128
-    lv_label_set_text(s_lbl_city, "--");
-    lv_obj_set_pos(s_lbl_city, 20, 46);   /* 46..66 */
-#else
     lv_label_set_text(s_lbl_city, "--");
     lv_obj_set_pos(s_lbl_city, 24, 86);
-#endif
 
     /* Sıcaklık — Montserrat 48 (Nunito ExtraBold 70 yerine).
      *
@@ -476,15 +411,8 @@ static void build_dynamic_text_labels(lv_obj_t* screen)
     s_lbl_temp = lv_label_create(screen);
     lv_obj_remove_style_all(s_lbl_temp);
     lv_label_set_long_mode(s_lbl_temp, LV_LABEL_LONG_CLIP);
-#ifdef BOARD_VARIANT_LCD128
-    /* Session 41 (mockup): "21°" tek etiket, 48 punto, ORTALI — ayrı "°"
-     * etiketi yok; ortalama sabit kutuda olduğu için kayma sorunu yok. */
-    lv_obj_set_size(s_lbl_temp, 200, 56);
-    lv_obj_set_style_text_align(s_lbl_temp, LV_TEXT_ALIGN_CENTER, 0);
-#else
     lv_obj_set_size(s_lbl_temp, 140, 70);
     lv_obj_set_style_text_align(s_lbl_temp, LV_TEXT_ALIGN_RIGHT, 0);
-#endif
     lv_obj_set_style_text_color(s_lbl_temp, lv_color_white(), 0);
     lv_obj_set_style_text_font(s_lbl_temp, &lv_font_montserrat_48, 0);
     lv_obj_set_style_bg_color(s_lbl_temp, lbl_bg, 0);
@@ -497,96 +425,52 @@ static void build_dynamic_text_labels(lv_obj_t* screen)
     lv_obj_set_style_transform_scale_x(s_lbl_temp, 256, 0);
     lv_obj_set_style_transform_scale_y(s_lbl_temp, 256, 0);
     lv_obj_set_style_transform_skew_x(s_lbl_temp, 0, 0);
-#ifdef BOARD_VARIANT_LCD128
-    lv_label_set_text(s_lbl_temp, "--°");
-#else
     lv_label_set_text(s_lbl_temp, "--");
-#endif
     /* Mont 48'de "14" ≈ 56 px, ° Mont 28 ≈ 18 px → combo ~74 px.
      * Center on 410: visual_left = 168. Text RIGHT-align in 140-px bbox →
      * bbox.right = 168+56 = 224 → bbox.x = 84 (even). */
-#ifdef BOARD_VARIANT_LCD128
-    lv_obj_set_pos(s_lbl_temp, 20, 66);   /* 66..122 */
-#else
     lv_obj_set_pos(s_lbl_temp, 84, 130);
-#endif
 
     /* Derece simgesi — Mont 28 (Mont 36 yerine; daha kompakt ve uyumlu) */
-#ifndef BOARD_VARIANT_LCD128
     s_lbl_temp_deg = lv_label_create(screen);
     lv_obj_remove_style_all(s_lbl_temp_deg);
     lv_label_set_long_mode(s_lbl_temp_deg, LV_LABEL_LONG_CLIP);
-#ifdef BOARD_VARIANT_LCD128
-    lv_obj_set_size(s_lbl_temp_deg, 24, 20);
-#else
     lv_obj_set_size(s_lbl_temp_deg, 40, 36);
-#endif
     lv_obj_set_style_text_align(s_lbl_temp_deg, LV_TEXT_ALIGN_LEFT, 0);
     lv_obj_set_style_text_color(s_lbl_temp_deg, lv_color_white(), 0);
-#ifdef BOARD_VARIANT_LCD128
-    lv_obj_set_style_text_font(s_lbl_temp_deg, &lv_font_montserrat_16, 0);
-#else
     lv_obj_set_style_text_font(s_lbl_temp_deg, &lv_font_montserrat_28, 0);
-#endif
     lv_obj_set_style_bg_color(s_lbl_temp_deg, lbl_bg, 0);
     lv_obj_set_style_bg_opa(s_lbl_temp_deg, LV_OPA_COVER, 0);
     lv_obj_set_style_pad_all(s_lbl_temp_deg, 0, 0);
     lv_label_set_text(s_lbl_temp_deg, "°");
     lv_obj_set_pos(s_lbl_temp_deg, 224, 134);
-#endif /* !LCD128 — Session 41: 240'ta ° sıcaklık etiketinin içinde */
 
     /* Açıklama */
     s_lbl_desc = lv_label_create(screen);
     lv_obj_remove_style_all(s_lbl_desc);
     lv_label_set_long_mode(s_lbl_desc, LV_LABEL_LONG_CLIP);
-#ifdef BOARD_VARIANT_LCD128
-    lv_obj_set_size(s_lbl_desc, 200, 20);
-#else
     lv_obj_set_size(s_lbl_desc, 360, 34);
-#endif
     lv_obj_set_style_text_color(s_lbl_desc, lv_color_white(), 0);
-#ifdef BOARD_VARIANT_LCD128
-    lv_obj_set_style_text_font(s_lbl_desc, &lv_font_montserrat_14, 0);
-#else
     lv_obj_set_style_text_font(s_lbl_desc, &lv_font_montserrat_22, 0);
-#endif
     lv_obj_set_style_text_align(s_lbl_desc, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_bg_color(s_lbl_desc, lbl_bg, 0);
     lv_obj_set_style_bg_opa(s_lbl_desc, LV_OPA_COVER, 0);
     lv_obj_set_style_pad_all(s_lbl_desc, 0, 0);
-#ifdef BOARD_VARIANT_LCD128
-    lv_obj_set_style_text_color(s_lbl_desc, lv_color_make(0xCC, 0xCC, 0xCC), 0);
-    lv_obj_set_pos(s_lbl_desc, 20, 124);   /* 124..144 */
-#else
     lv_obj_set_pos(s_lbl_desc, 24, 230);
-#endif
     lv_label_set_text(s_lbl_desc, "Loading...");
 
     /* H/L */
     s_lbl_hilo = lv_label_create(screen);
     lv_obj_remove_style_all(s_lbl_hilo);
     lv_label_set_long_mode(s_lbl_hilo, LV_LABEL_LONG_CLIP);
-#ifdef BOARD_VARIANT_LCD128
-    lv_obj_set_size(s_lbl_hilo, 200, 16);
-#else
     lv_obj_set_size(s_lbl_hilo, 360, 26);
-#endif
     lv_obj_set_style_text_color(s_lbl_hilo, lv_color_make(0xCC, 0xCC, 0xCC), 0);
-#ifdef BOARD_VARIANT_LCD128
-    lv_obj_set_style_text_font(s_lbl_hilo, &lv_font_montserrat_12, 0);
-#else
     lv_obj_set_style_text_font(s_lbl_hilo, &lv_font_montserrat_16, 0);
-#endif
     lv_obj_set_style_text_align(s_lbl_hilo, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_bg_color(s_lbl_hilo, lbl_bg, 0);
     lv_obj_set_style_bg_opa(s_lbl_hilo, LV_OPA_COVER, 0);
     lv_obj_set_style_pad_all(s_lbl_hilo, 0, 0);
-#ifdef BOARD_VARIANT_LCD128
-    lv_obj_set_style_text_color(s_lbl_hilo, lv_color_make(0x8E, 0x8E, 0x93), 0);
-    lv_obj_set_pos(s_lbl_hilo, 20, 146);   /* 146..162 */
-#else
     lv_obj_set_pos(s_lbl_hilo, 24, 266);
-#endif
     lv_label_set_text(s_lbl_hilo, "H:--°  L:--°");
 }
 
@@ -832,11 +716,7 @@ static void overlay_open(void)
     /* Tam ekran kapsayıcı, scrollable column flex */
     s_overlay = lv_obj_create(s_screen);
     lv_obj_remove_style_all(s_overlay);
-#ifdef BOARD_VARIANT_LCD128
-    lv_obj_set_size(s_overlay, 240, 240);
-#else
     lv_obj_set_size(s_overlay, 410, 502);
-#endif
     lv_obj_set_pos(s_overlay, 0, 0);
 
     /* Solid bg — ana ekran ile aynı koyu mavi. Gradient kaldırıldı (label
@@ -849,15 +729,9 @@ static void overlay_open(void)
     lv_obj_set_flex_align(s_overlay, LV_FLEX_ALIGN_START,
                                      LV_FLEX_ALIGN_CENTER,
                                      LV_FLEX_ALIGN_CENTER);
-#ifdef BOARD_VARIANT_LCD128
-    lv_obj_set_style_pad_top(s_overlay, 40, 0);
-    lv_obj_set_style_pad_bottom(s_overlay, 30, 0);
-    lv_obj_set_style_pad_row(s_overlay, 10, 0);
-#else
     lv_obj_set_style_pad_top(s_overlay, 70, 0);     /* AMOLED üst eğri için */
     lv_obj_set_style_pad_bottom(s_overlay, 60, 0);
     lv_obj_set_style_pad_row(s_overlay, 18, 0);
-#endif
     lv_obj_set_scrollbar_mode(s_overlay, LV_SCROLLBAR_MODE_OFF);
     lv_obj_set_scroll_dir(s_overlay, LV_DIR_VER);
     lv_obj_set_scroll_snap_y(s_overlay, LV_SCROLL_SNAP_NONE);
@@ -879,17 +753,14 @@ static void overlay_open(void)
     /* Primary olmayan şehirleri sırayla ekle */
     for (int i = 0; i < WEATHER_CITY_COUNT; i++) {
         if (i == primary) continue;
+        if (i == WEATHER_CITY_AUTO && weather_service_auto_fixed_slot() > 0) continue;   /* konum = sabit şehir: tekrar etme */
         build_city_card(s_overlay, i);
     }
 
     /* "+" butonu — gri yuvarlak */
     lv_obj_t* add_btn = lv_obj_create(s_overlay);
     lv_obj_remove_style_all(add_btn);
-#ifdef BOARD_VARIANT_LCD128
-    lv_obj_set_size(add_btn, 40, 40);
-#else
     lv_obj_set_size(add_btn, 56, 56);
-#endif
     lv_obj_add_flag(add_btn, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_clear_flag(add_btn, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_style_bg_color(add_btn, lv_color_make(0x55, 0x55, 0x60), 0);
@@ -899,11 +770,7 @@ static void overlay_open(void)
 
     lv_obj_t* plus = lv_label_create(add_btn);
     lv_obj_set_style_text_color(plus, lv_color_white(), 0);
-#ifdef BOARD_VARIANT_LCD128
-    lv_obj_set_style_text_font(plus, &lv_font_montserrat_22, 0);
-#else
     lv_obj_set_style_text_font(plus, &lv_font_montserrat_36, 0);
-#endif
     lv_label_set_text(plus, "+");
     lv_obj_center(plus);
 
@@ -994,12 +861,7 @@ static void on_start(lv_obj_t* screen)
      * gradient'ten farklı bir y-noktasındaki renge denk geliyordu → label edge'i
      * gradient'ten ayırt ediliyordu. Solid renk ile label-bg ve screen-bg
      * tamamen aynı → label dikdörtgenleri kaybolup düz görünüyor. */
-#ifdef BOARD_VARIANT_LCD128
-    /* Session 41 (mockup): saf siyah zemin, ikonsuz tipografik düzen. */
-    lv_obj_set_style_bg_color(screen, lv_color_black(), 0);
-#else
     lv_obj_set_style_bg_color(screen, lv_color_make(0x03, 0x0A, 0x1F), 0);
-#endif
     lv_obj_set_style_bg_opa(screen, LV_OPA_COVER, 0);
     /* Gradient flag'ini explicit kapat (önceki gradient style'larından kalıntı
      * olmasın diye) */
@@ -1010,7 +872,6 @@ static void on_start(lv_obj_t* screen)
     /* Sol turuncu liste ikonu — TIKLANIR (overlay aç).
      * Hit-target 44×44 olacak şekilde küçük ikon biraz büyük bir kapsayıcıya
      * konuluyor; parmak ucu ile kolayca isabet ettirilebilsin. */
-#ifndef BOARD_VARIANT_LCD128   /* Session 41: 240'ta liste ikonu yok (şehir adı tıklanır) */
     s_listicon = lv_obj_create(screen);
     lv_obj_remove_style_all(s_listicon);
     lv_obj_set_size(s_listicon, 56, 56);
@@ -1033,86 +894,31 @@ static void on_start(lv_obj_t* screen)
     lv_label_set_text(listicon_lbl, LV_SYMBOL_LIST);
     lv_obj_center(listicon_lbl);
     lv_obj_add_event_cb(s_listicon, listicon_click_cb, LV_EVENT_CLICKED, NULL);
-#endif /* !LCD128 */
 
     // Saat (orta) — 22pt'de üst kenar AMOLED'in eğrisine giriyor ve yamuk
     // görünüyordu. 20pt + y=36 ile glyph üst kenarı düz alana sığıyor.
     s_lbl_time = lv_label_create(screen);
     lv_obj_set_style_text_color(s_lbl_time, lv_color_white(), 0);
-#ifdef BOARD_VARIANT_LCD128
-    lv_obj_set_style_text_font(s_lbl_time, &lv_font_montserrat_14, 0);
-    lv_obj_set_style_text_color(s_lbl_time, lv_color_make(0x8E, 0x8E, 0x93), 0);
-    lv_obj_set_style_text_align(s_lbl_time, LV_TEXT_ALIGN_CENTER, 0);
-    lv_label_set_long_mode(s_lbl_time, LV_LABEL_LONG_CLIP);
-    lv_obj_set_width(s_lbl_time, 80);
-    lv_obj_align(s_lbl_time, LV_ALIGN_TOP_MID, 0, 24);
-#else
     lv_obj_set_style_text_font(s_lbl_time, &lv_font_montserrat_20, 0);
     lv_obj_set_style_text_align(s_lbl_time, LV_TEXT_ALIGN_CENTER, 0);
     lv_label_set_long_mode(s_lbl_time, LV_LABEL_LONG_CLIP);
     lv_obj_set_width(s_lbl_time, 120);
     lv_obj_align(s_lbl_time, LV_ALIGN_TOP_MID, 0, 36);
-#endif
     lv_label_set_text(s_lbl_time, "--:--");
 
     // Sağ üst hava ikon kutusu (44×44)
-#ifndef BOARD_VARIANT_LCD128   /* Session 41: 240'ta hava ikonu yok */
     s_icon_box = lv_obj_create(screen);
     lv_obj_remove_style_all(s_icon_box);
     lv_obj_set_size(s_icon_box, 44, 44);
     lv_obj_set_pos(s_icon_box, 410 - 44 - 30, 26);
     lv_obj_clear_flag(s_icon_box, (lv_obj_flag_t)(LV_OBJ_FLAG_CLICKABLE |
                                                    LV_OBJ_FLAG_SCROLLABLE));
-#endif
 
     /* Dynamic-text label'lar yardımcı fonksiyondan oluşturuluyor — şehir
      * tıklamasında yeniden oluşturmak için aynı fonksiyon kullanılacak. */
-#ifdef BOARD_VARIANT_LCD128
-    s_lbl_bg_color = lv_color_black();
-#else
     s_lbl_bg_color = lv_color_make(0x03, 0x0A, 0x1F);
-#endif
     build_dynamic_text_labels(screen);
 
-#ifdef BOARD_VARIANT_LCD128
-    /* ─── Session 41 (mockup): halka/pusula yerine üç sütunlu istatistik satırı
-     *   4      12      63        ← değer, 16 punto (UV turuncu, nem cyan)
-     *   UV    km/h     %         ← birim, 12 punto gri
-     * Değerler y=170..189, birimler 190..204; y=204'te kiriş x=57..183,
-     * küme 80..160 → daire içinde. */
-    {
-        struct { lv_obj_t** out; const char* unit; lv_color_t col; int cx; } cols[3] = {
-            /* Session 41b: kutular 40 px + 26 px adımla ÜST ÜSTE biniyordu; opak
-             * siyah zemin sonraki kutuyu öncekinin üstüne çiziyor, "18"in 8'i
-             * nem kutusunun altında kalıyordu. 32 px kutu, 34 px adım → 70..102,
-             * 104..136, 138..170: çakışma yok, "100" (28 px) sığar. */
-            { &s_lbl_uv,   "UV",   lv_color_make(0xFF, 0x9F, 0x0A),  86 },
-            { &s_lbl_wind, "km/h", lv_color_white(),                 120 },
-            { &s_lbl_hum,  "%",    lv_color_make(0x4F, 0xC3, 0xF7),  154 },
-        };
-        for (int i = 0; i < 3; i++) {
-            lv_obj_t* v = lv_label_create(screen);
-            lv_obj_remove_style_all(v);
-            lv_label_set_long_mode(v, LV_LABEL_LONG_CLIP);
-            lv_obj_set_size(v, 32, 20);
-            lv_obj_set_style_text_align(v, LV_TEXT_ALIGN_CENTER, 0);
-            lv_obj_set_style_text_font(v, &lv_font_montserrat_16, 0);
-            lv_obj_set_style_text_color(v, cols[i].col, 0);
-            lv_obj_set_style_bg_color(v, lv_color_black(), 0);
-            lv_obj_set_style_bg_opa(v, LV_OPA_COVER, 0);
-            lv_obj_set_pos(v, cols[i].cx - 16, 170);
-            lv_label_set_text(v, "0");
-            *cols[i].out = v;
-
-            lv_obj_t* u = lv_label_create(screen);
-            lv_obj_set_style_text_font(u, &lv_font_montserrat_12, 0);
-            lv_obj_set_style_text_color(u, lv_color_make(0x8E, 0x8E, 0x93), 0);
-            lv_label_set_text(u, cols[i].unit);
-            lv_obj_update_layout(u);
-            lv_obj_set_pos(u, cols[i].cx - lv_obj_get_width(u) / 2, 191);
-        }
-    }
-#else
     // ─── 3 halka widget (üst başlıksız) ───────────────────────────────────────
     const int RY = 320;
     const int RS = 110;
@@ -1130,7 +936,6 @@ static void on_start(lv_obj_t* screen)
                           lv_color_make(0x4F, 0xC3, 0xF7),
                           lv_color_make(0x10, 0x28, 0x40),
                           &s_lbl_hum, "%");
-#endif /* !LCD128 halkalar */
 
     update_ui_from_snapshot();
 

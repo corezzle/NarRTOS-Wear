@@ -95,7 +95,8 @@ esp_err_t pcf85063_init(void)
         pcf85063_set_time(&ct);
     }
 
-    // Control_2: Timer ve alarm kesmeleri kapalı, CLKOUT frekansı 32kHz (COF=7)
+    // Control_2: Timer ve alarm kesmeleri kapalı, CLKOUT KAPALI (COF=111; 000 olsaydı 32,768 kHz). SiP'te CLKOUT
+    // ESP32-S3'e bağlı değil (pinmap-tr §3.6), çıkış boşuna akım çekmesin.
     i2c_bus_write_reg(I2C_ADDR_PCF85063, PCF_REG_CTRL2, 0x07);
 
     ESP_LOGI(TAG, "PCF85063 init OK%s",

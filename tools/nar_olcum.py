@@ -86,7 +86,7 @@ def port_ac(bekle_acilis=60.0):
             print(f"kart hazır ({next((x for x in satirlar if 'uptime_s' in x), '')[:90]})", flush=True)
             return p
         time.sleep(2.0)
-    p.close(); sys.exit("kart komutlara cevap vermiyor: ürün yazılımı yüklü mü? (pio run -e nar_esp32s3 + tools/nar_yukle.sh, sonra USB çıkar-tak)")
+    p.close(); sys.exit("kart komutlara cevap vermiyor: ürün yazılımı yüklü mü? (pio run -e nar_esp32s3_saat + tools/nar_yukle.sh, sonra USB çıkar-tak)")
 
 
 def komut(p, metin, sure=3.0):

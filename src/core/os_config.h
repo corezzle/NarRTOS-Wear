@@ -6,9 +6,9 @@
 // API/ABI stabilite garantisi yok, breaking change'ler MINOR'a girebilir.
 // Major bump (1.0.0) ileride hardware / API stabilize olunca yapılacak.
 #define OS_VERSION_MAJOR 1
-#define OS_VERSION_MINOR 4
-#define OS_VERSION_PATCH 82
-#define OS_VERSION_STR   "1.4.82"
+#define OS_VERSION_MINOR 5
+#define OS_VERSION_PATCH 0
+#define OS_VERSION_STR   "1.5.0"
 
 /* OS_VERSION_CODE — manifest karşılaştırma için tek tam sayı.
  *   0.1.0  → 100
@@ -89,14 +89,8 @@
 #define OTA_PROGRESS_PUSH_MS 250       // Progress UI update min interval
 
 // ─── GPIO Pin Map ─────────────────────────────────────────────────────────────
-// v1.2.9: Board varyantı — esp32s3_lcd128 env'i (-DBOARD_VARIANT_LCD128) kendi
-// pin haritasını ayrı dosyadan alır. Default AMOLED build'ında bu macro tanımsız
-// → aşağıdaki 2.06" pin map'i OLDUĞU GİBİ derlenir, davranış değişmez.
-#ifdef BOARD_VARIANT_LCD128
-#include "os_config_lcd128_pins.h"
-#else
-
-// (ESP32-S3-Touch-AMOLED-2.06)
+// 2026-12-06: tek kart NAR-ESP32S3 saat (diğer kartların pin haritaları silindi).
+// Ekran/dokunmatik/SD/buton pinleri AMOLED 2.06 referans kartıyla aynı.
 // Display (CO5300/SH8601 QSPI) — verified from BSP
 #define PIN_DISP_CS         12
 #define PIN_DISP_SCLK       11
@@ -105,7 +99,7 @@
 #define PIN_DISP_D2          6
 #define PIN_DISP_D3          7
 #define PIN_DISP_RST         8
-#define PIN_DISP_TE         -1   // Not connected on this board
+#define PIN_DISP_TE         13   // 2026-12-08: şema LCD_TE -> GPIO13 (ölçüm 59,7 Hz, darbe ~1 ms; yalnız ekran açıkken)
 
 // I2C Bus (shared: FT3168, AXP2101, PCF85063) — verified from BSP
 #define PIN_I2C_SDA         15
@@ -121,9 +115,7 @@
 
 // NAR-ESP32S3 (SiP iç şeması): RTC kesme çıkışı PCF85063 INT → GPIO39.
 // Henüz kullanılmıyor (saat polling ile okunuyor); alarm/uyandırma için hazır.
-#ifdef BOARD_VARIANT_NAR
 #define PIN_RTC_INT         39
-#endif
 
 // Touch
 #define PIN_TOUCH_RST        9
@@ -132,11 +124,7 @@
 // IMU IRQ. Hazır geliştirme kartlarında QMI8658 INT1 → GPIO21 ama sürücü ICM42670 olduğu için kullanılmıyor.
 // NAR şeması (2026-11-04): ICM-42670-P pin 4 INT1 → GPIO21 (SiP pin 27, TP43), INT2 bağlı değil.
 // GPIO21 RTC IO → derin uykudan EXT1 ile uyandırabilir. Donanımcı doğruladı (2026-11-04).
-#ifdef BOARD_VARIANT_NAR
 #define PIN_IMU_INT1        21
-#else
-#define PIN_IMU_INT1        -1   // Not used
-#endif
 
 // PMIC IRQ
 #define PIN_PMIC_IRQ        -1   // Not wired on this board
@@ -162,14 +150,8 @@
 // NAR: buzzer YOK (şema 2026-11-04: titreşim motoru GPIO18/Q1); GPIO21 = IMU INT1 → LEDC çıkışı
 // IMU'nun push-pull INT çıkışına karşı sürerdi. -1 = audio_service başlatılmaz.
 #ifndef PIN_BUZZER
-#ifdef BOARD_VARIANT_NAR
 #define PIN_BUZZER          -1
-#else
-#define PIN_BUZZER          21
 #endif
-#endif
-
-#endif /* BOARD_VARIANT_LCD128 */
 
 // ─── Task Configuration ───────────────────────────────────────────────────────
 #ifndef UI_TASK_CORE
@@ -206,7 +188,15 @@ typedef enum {
     APP_ID_GALLERY      = 9,
     APP_ID_ALARM        = 10,
     APP_ID_STORE        = 11,   /* v1.2.4 (2026-05-19): App Store / mağaza */
-    APP_ID_HQMSG        = 12,   /* v1.2.9 (2026-08-19): Genel Müdürlük mesaj ekranı */
+    /* 12: APP_ID_HQMSG (Genel Müdürlük mesaj ekranı) 2026-12-06 silindi; numara boş bırakıldı */
+    APP_ID_RACE         = 13,   /* 2026-12-05: bilek eğimiyle araba yarışı */
+    APP_ID_HEALTH       = 14,   /* 2026-12-05: sağlık (bugün / uyku / düşme) */
+    APP_ID_CARD         = 15,   /* 2026-12-06: kartvizit QR */
+    APP_ID_PLATFORM     = 16,   /* 2026-12-06: özgün platform oyunu (Nar Quest) */
+    APP_ID_SNAKE        = 17,   /* 2026-12-06: klasik yılan (LCD görünümü) */
+    APP_ID_WORKOUT      = 18,   /* 2026-12-06: Workout (Apple düzeni; elle + otomatik başlatma) */
+    APP_ID_LOCATION     = 19,   /* 2026-12-07: Wi-Fi oda bulma (Location) */
+    APP_ID_MEMO         = 20,   /* 2026-12-09: Voice Memos (kayıt + telefonda dinleme) */
     APP_ID_COUNT
 } app_id_t;
 
@@ -245,6 +235,13 @@ typedef enum {
 // hesaplanır (axp2101_set_charge_current_auto): ör. 340 mAh → 100 mA,
 // 1000 mAh → 300 mA. AXP2101'in yazabildiği kademeye AŞAĞI yuvarlanır.
 // !!! KENDİ PİLİNİN GERÇEK mAh DEĞERİNİ YAZ !!!
+/* 2026-12-11 kullanıcı: "menülerdeki yay olayını iptal et, sadece kendimiz sürüklediğimiz olsun". 1: listeler/menü
+ * yalnız parmakla kayar; bırakınca süzülme (atılma) yok, kenarda esneme/geri yaylanma yok. Sayfaya oturan kaydırıcılar
+ * (Health, Workout sayfaları) sayfaya oturmaya devam eder. 0: eski atalet davranışı. */
+#ifndef NAR_SADECE_SURUKLE
+#define NAR_SADECE_SURUKLE 1
+#endif
+
 #ifndef BATT_CAPACITY_MAH
-#define BATT_CAPACITY_MAH  500
+#define BATT_CAPACITY_MAH  300   /* 2026-12-10 kullanıcı: NAR saat pili 300 mAh (500 iken şarj 150 mA = 0,5C idi) → 100 mA */
 #endif

@@ -61,6 +61,21 @@ void  app_manager_launch_no_anim(app_id_t id);
 
 void  app_manager_back(void);
 app_id_t app_manager_current_id(void);
+/** Kayıtlı uygulamanın adı (arayüzdeki name); bilinmiyorsa "?" (2026-12-07, UI profilleyici). */
+const char* app_manager_app_name(app_id_t id);
+/** Ekrandaki (ya da yüklenmekte olan) LVGL ekranı s_current uygulamasının ekranı mı (teşhis, 2026-12-06). */
+bool  app_manager_screen_consistent(void);
+
+/**
+ * 2026-12-07 (akıcılık): ekran kapalıdan açıldı (UI görevinden, LVGL döngüsü dışında çağrılır).
+ *  - Ekran kapalıyken kuyrukta biriken (bayat) tuş olayları atılır.
+ *  - btn = EVENT_BTN_TOP / EVENT_BTN_BOTTOM ise ekranı o tuş açmıştır: aynı tuşun bırakma olayı
+ *    t_us'tan sonraki 800 ms içinde kuyruktan çıkarsa yutulur (uyandıran basış "geri" / "menü" sayılmaz).
+ *    Bırakma zaten kuyruktan atıldıysa ve tuş basılı değilse yutma kurulmaz.
+ *  - btn başka bir değer (ör. 0) ise yalnız bayat olaylar atılır.
+ * Zaman, olayın kuyruktan alındığı andır (ISR olaylarında timestamp_ms = 0).
+ */
+void  app_manager_note_wake(event_type_t btn, int64_t t_us);
 
 /**
  * @brief Ekrandaki tüm child widget'lara LV_OBJ_FLAG_GESTURE_BUBBLE ekler.

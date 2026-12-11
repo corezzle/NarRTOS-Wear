@@ -6,7 +6,7 @@ Projelere dokunmaz; senin elle yazdığın komutların aynısını (pio / esptoo
   nar                      menü
   nar test <proje> [env]   derle + yükle + monitör      (--build / --upload / --monitor ile daraltılır)
   nar monitor [proje]      yalnız monitör
-  nar os [env]             embedded-wear-os (varsayılan nar_esp32s3)
+  nar os [env]             embedded-wear-os (tek ortam nar_esp32s3_saat, 2026-12-06)
   nar probe                ESP'yi SWD probuna (esp-usb-bridge) çevir
   nar slm [--stay]         nRF9151'e SLM yaz (tek oturum), sonra lte'ye dön ve AT'yi doğrula
   nar modemfw              modem yazılımı PTI -> 2.0.4 (fmfu akışı)
@@ -52,7 +52,7 @@ PROJECTS = {
     'swd':     ('narrtos-swd-test',       ['swd'],                      'SWD bit-bang testi (ALDO1 döngüsü var, dikkat)'),
     'csi':     ('narrtos-espcsi',         ['s3_csi', 'c6_csi'],         'ESP CSI'),
     'drive':   ('narrtos-drive',          ['esp32s3_drive', 'esp32s3_drive_lcd128'], 'NarRTOS-Drive'),
-    'os':      ('embedded-wear-os',       ['nar_esp32s3', 'esp32s3_wearable', 'esp32s3_18inch', 'esp32s3_lcd128'], 'NarRTOS Wear OS'),
+    'os':      ('embedded-wear-os',       ['nar_esp32s3_saat'], 'NarRTOS Wear OS'),
 }
 DRY = False
 

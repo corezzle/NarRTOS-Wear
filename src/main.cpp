@@ -29,13 +29,19 @@
 #include "hal/i2c_bus.h"
 
 #include "drivers/display/co5300_driver.h"
+#include <nvs.h>
 #include "drivers/touch/ft3168_driver.h"
 #include "drivers/imu/icm42670_driver.h"
 #include "drivers/power/axp2101_driver.h"
 #include "drivers/rtc/pcf85063_driver.h"
 
 #include "services/ui_service.h"
-#include "assets/corezzle_logo_a8_140.h"   /* Session 37: açılış logosu */
+#include "services/fall_service.h"
+#include "services/sleep_log.h"
+#include "services/evlog.h"
+#include "services/fall_capture.h"
+#include "services/pwrkey_service.h"
+#include "services/mic_service.h"
 #include <lvgl.h>
 #include "services/sensor_service.h"
 #include "services/power_service.h"
@@ -45,17 +51,18 @@
 #include "services/alarm_service.h"
 #include "services/audio_service.h"
 #include "services/ota_service.h"
-#include "services/telemetry_service.h"
-#include "services/can_service.h"
-#include "drivers/can/twai_driver.h"
-#include "services/gps_service.h"
 #include "services/activity_service.h"
-#include "services/vibration_service.h"  /* v1.2.9b — LCD128 telemetri */
-#include "services/command_service.h"    /* USB seri komut arayüzü (LCD128) */
-#include "services/ble_service.h"          /* v1.2.8 — iPhone ANCS bridge */
+#include "services/location_service.h"
+#include "services/mqtt_service.h"
+#include "services/battery_profile.h"
+#include "services/vibration_service.h"
+#include "services/command_service.h"    /* USB seri + BLE komut arayüzü */
+#include "services/ble_service.h"
+#include "services/cts_client.h"          /* v1.2.8 — iPhone ANCS bridge */
 #include "services/ancs_service.h"
 #include "services/notification_store.h"
 #include "services/notification_banner.h"  /* v1.4.70 — slide-down overlay */
+#include "services/call_screen.h"          /* 2026-12-06 gelen arama ekranı */
 #include "services/selftest_service.h"     /* açılış donanım checklist'i (yalnız seri) */
 
 #include <esp_log.h>
@@ -65,9 +72,15 @@
 #include <esp_sleep.h>
 #include <esp_rom_sys.h>
 #include <driver/gpio.h>
+#include <esp_pm.h>
+#include <esp_private/sleep_cpu.h>
+#include <esp_netif.h>
+#include <esp_event.h>
+#include <esp_sleep.h>
 #include <driver/rtc_io.h>
 #include <nvs_flash.h>
 
+volatile uint32_t g_ui_hmax5 = 0;   /* 2026-12-06: son 5 dk'nın en uzun UI karesi (ms) */
 static const char* TAG = "MAIN";
 
 // ─── Synchronization Primitives ──────────────────────────────────────────────
@@ -240,12 +253,6 @@ static void verify_or_resleep(gpio_num_t pin, const char* label)
         ESP_LOGW(TAG, "Spurious wake from %s (GPIO%d): %s — back to deep sleep",
                  label, (int)pin, fail_reason);
 
-#if defined(BOARD_VARIANT_NAR) && !defined(NAR_RELEASE)
-        /* 2026-11-05: NAR test derlemesi derin uykuya hiç girmez (power_service ile aynı kural);
-         * eski firmware'dan kalan bir uyanışta bile geri uyumak yerine açılışa devam edilir. */
-        ESP_LOGW(TAG, "NAR test derlemesi: geri uyunmuyor, acilisa devam");
-        return;
-#endif
         /* EXT1'i tekrar arm et — display rails AXP2101'de zaten kapalı.
          * BTN_BOTTOM (GPIO 10) mask'tan ÇIKARILDI: pin 200 ms boyunca %100
          * LOW okunuyor (donanım sorunu — bkz axp2101_driver.cpp:341+ yorum).
@@ -340,6 +347,40 @@ static void handle_wakeup_reason(void)
  * Stack: 8KB internal SRAM (LVGL internals must not be in PSRAM for speed)
  * Priority: UI_TASK_PRIORITY (5)
  */
+
+#if defined(NAR_LIGHT_SLEEP)
+/* 2026-12-05 (güç planı A): otomatik hafif uyku. CPU kilitsizken 40 MHz'e iner ve boşta uyur; ekran açıkken
+ * UI görevi ESP_PM_CPU_FREQ_MAX kilidini tutar (çizim 240 MHz). Uyku sırasında pinler etkin ayarında kalır
+ * (ekran RESET/CS, dokunmatik RST, motor yüzmesin). */
+static esp_pm_lock_handle_t s_ui_cpu_lock = NULL;
+static volatile bool s_ui_kick = false;   /* ekran kapalıyken LVGL'i bir tur çalıştır (bildirim bandı vb.) */
+
+static void ui_kick_listener(notif_event_type_t evt, uint32_t uid, void* ud)
+{
+    (void)ud;
+    /* 2026-12-07: bastırılan bildirim (Center / Rahatsız Etmeyin / taslak / eski) ekran kapalıyken LVGL turu açmaz */
+    if (!notification_banner_should_kick((int)evt, uid)) return;
+    s_ui_kick = true;    /* BLE görevinden: banner lv_async_call ile kuyrukta, UI döngüsü uyansın */
+}
+
+static void light_sleep_setup(void)
+{
+    static const int keep[] = { 0, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14, 15, 18, 21, 38 };
+    for (size_t i = 0; i < sizeof(keep) / sizeof(keep[0]); i++) gpio_sleep_sel_dis((gpio_num_t)keep[i]);
+    /* GPIO uyandırması KULLANILMAZ: gpio_wakeup_enable pinin kesme türünü seviyeye çeviriyor; tuş basılıyken
+     * (ya da IMU INT1 latched düşükken) kenar ISR'si durmadan tetiklenip kesme bekçisi çöküşü veriyordu
+     * (2026-12-05, açılış döngüsü). Uyanma, görevlerin zamanlayıcıyla 100 ms / 500 ms yoklamasıyla olur. */
+
+    notification_store_add_listener(ui_kick_listener, NULL);
+    esp_pm_lock_create(ESP_PM_CPU_FREQ_MAX, 0, "ui", &s_ui_cpu_lock);
+    esp_pm_lock_acquire(s_ui_cpu_lock);              /* açılış: ekran açık */
+    esp_pm_config_t pm = { .max_freq_mhz = 240, .min_freq_mhz = 40, .light_sleep_enable = true };
+    esp_err_t e = esp_pm_configure(&pm);
+    ESP_LOGI(TAG, "hafif uyku: esp_pm_configure %s (240/40 MHz, otomatik hafif uyku)", esp_err_to_name(e));
+}
+#endif
+
+volatile int g_ui_stage = 0;   /* teşhis: UI döngüsünün hangi adımında kalındı */
 static void task_ui(void* arg)
 {
     ESP_LOGI(TAG, "[Core0] UI Task started");
@@ -349,6 +390,15 @@ static void task_ui(void* arg)
 
     // 2. Init LVGL + bind display/input drivers
     ui_service_init();
+    /* 2026-12-08: Ayarlar > Rotate Screen seçimi (NVS "disp"/"cevrik") */
+    {
+        nvs_handle_t h; uint8_t v = 0;
+        /* 2026-12-09 kullanıcı: ayarlar kapanıp açılınca korunmalı → kayıtlı çevrik yön açılışta uygulanır
+         * (2026-12-08 akşamından beri açılışta düze sıfırlanıyordu; çevrik yön parazit şikâyetiyle doğrulanmamıştı). */
+        if (nvs_open("disp", NVS_READONLY, &h) == ESP_OK) { nvs_get_u8(h, "cevrik", &v); nvs_close(h); }
+        if (v) { ui_service_lock(); co5300_yon_cevir(true); ui_service_unlock(); }
+    }
+    co5300_te_daima();   /* 2026-12-08: LVGL gönderimleri de panel taramasına eşlenir (yırtılma) */
 
     // 2b. BOOT SPINNER — yeşil flash anti-pattern düzeltmesi.
     //
@@ -368,35 +418,9 @@ static void task_ui(void* arg)
         lv_obj_set_style_bg_color(boot_screen, lv_color_black(), 0);
         lv_obj_set_style_bg_opa(boot_screen, LV_OPA_COVER, 0);
 
-        /* Session 37: iPhone tarzı açılış markası — siyah zeminde ortada
-         * Corezzle logosu (kadranın üstünde kullanılan A8 asset'in aynısı,
-         * beyaza boyanır), altında ince spinner. Logo ekran yüksekliğinin
-         * ~%40'ına ölçeklenir; asset 140x175 olduğu için ölçek katsayısı
-         * hedef yükseklikten türetilir (256 = 1x). */
-#ifdef BOARD_VARIANT_LCD128
-        /* Session 37c: 96 → 140 → 165 px. Yuvarlak ekranda pratik üst sınır:
-         * asset oranı 140/175 = 0.8, yani çizilen kutu 132×165, merkez
-         * (120,106) → en uzak köşe r≈117 (< 120). Spinner logonun 8 px
-         * altına indi; daha büyük logo spinner'ı bezelin altına iter. */
-        const int32_t logo_h    = 165;   /* 240 ekranda ~%69 */
-        const int32_t logo_dy   = -14;
-        const int32_t spin_d    = 34;
-        const int32_t spin_dy   = 94;
-#else
-        const int32_t logo_h    = 330;   /* 502 ekranda ~%66 */
-        const int32_t logo_dy   = -30;
+        /* Açılış: siyah zeminde yalnız dönen halka (markasız; 2026-12-06 logo varlıkları silindi). */
         const int32_t spin_d    = 60;
         const int32_t spin_dy   = 170;
-#endif
-        lv_obj_t* logo = lv_image_create(boot_screen);
-        lv_image_set_src(logo, &corezzle_logo_a8_140);
-        lv_image_set_pivot(logo, corezzle_logo_a8_140.header.w / 2,
-                                 corezzle_logo_a8_140.header.h / 2);
-        lv_image_set_scale(logo, (uint32_t)(256 * logo_h / corezzle_logo_a8_140.header.h));
-        /* A8 (yalnız alfa) asset → renk recolor ile verilir. */
-        lv_obj_set_style_image_recolor(logo, lv_color_white(), 0);
-        lv_obj_set_style_image_recolor_opa(logo, LV_OPA_COVER, 0);
-        lv_obj_align(logo, LV_ALIGN_CENTER, 0, logo_dy);
 
         lv_obj_t* spinner = lv_spinner_create(boot_screen);
         lv_obj_set_size(spinner, spin_d, spin_d);
@@ -454,6 +478,16 @@ static void task_ui(void* arg)
      * register olur, yeni bildirim geldiğinde lv_async_call ile UI thread'de
      * banner çizer. LVGL hazır olduktan SONRA init edilmeli. */
     notification_banner_init();
+    call_screen_init();          /* 2026-12-06: gelen arama ekranı (ANCS) */
+
+#if defined(IMU_FALL_DETECT) && IMU_FALL_DETECT
+    /* 2026-12-04: düşme algılama (APEX serbest düşüş) uyarı katmanı */
+    fall_service_init();
+#endif
+#if defined(PWRKEY_LONG_OFF) && PWRKEY_LONG_OFF
+    /* 2026-12-05: güç tuşuna uzun basınca onaylı kapatma */
+    pwrkey_service_init();
+#endif
 
     // Signal other tasks
     xEventGroupSetBits(s_boot_events, BOOT_DISPLAY_READY);
@@ -489,9 +523,12 @@ static void task_ui(void* arg)
     uint32_t last_lvtick = 0;  /* LVGL saatinin gerçek saate göre hızı (lvspd) */
     for (;;) {
         int64_t  h0 = esp_timer_get_time();
+        g_ui_stage = 1;
         uint32_t time_to_next = ui_service_tick();   // lv_timer_handler() iç çağrı
+        g_ui_stage = 2;
         uint32_t h_ms = (uint32_t)((esp_timer_get_time() - h0) / 1000);
         if (h_ms > hmax_ms) hmax_ms = h_ms;
+        if (h_ms > g_ui_hmax5) g_ui_hmax5 = h_ms;   /* 2026-12-06: 5 dk özet (power_service okur, sıfırlar) */
         if (h_ms > 100) {
             stall_cnt++;
             /* Büyük AMOLED'de tam kare çizimi tek başına ~100-110 ms sürebilir;
@@ -509,6 +546,64 @@ static void task_ui(void* arg)
         uint32_t delay_ms = time_to_next;
         if (delay_ms < 3)  delay_ms = 3;
         if (delay_ms > 16) delay_ms = 16;
+#if defined(NAR_LIGHT_SLEEP)
+        /* Ekran kapalıyken LVGL çalıştırılmaz (çizim yok, CPU kilidi bırakılır → hafif uyku). Dokunmatik INT
+         * düşerse bir tur LVGL çalışır: touch_read_cb uyandırma yolunu (POWER_WAKE_SRC_TOUCH_OFF) işletir. */
+        {
+            static bool s_locked = true;
+            event_type_t wake_btn = (event_type_t)0;   /* 2026-12-07: ekranı açan tuş (app_manager_note_wake) */
+            while (power_service_get_state() == POWER_STATE_DISPLAY_OFF) {
+                if (s_locked) { esp_pm_lock_release(s_ui_cpu_lock); s_locked = false;
+                                (void)axp2101_pkey_short_pressed(); }   /* ekran açıkken kalmış kısa basış uyandırmasın */
+                /* NAR CST820: INT pini güvenilir değil (kısa darbe) → dokunuş yongadan sorulur. Tuş ve IMU
+                 * kenar kesmeleri hafif uykuda kaçabildiği için seviyeye bakılır. */
+                if (!power_service_touch_sleep()) {   /* pil profili: dokununca açılma */
+                    ft3168_point_t tp;
+                    if (ft3168_read(&tp) == ESP_OK && tp.pressed) {
+                        power_service_user_activity(POWER_WAKE_SRC_TOUCH_OFF);
+                        break;
+                    }
+                }
+                if (gpio_get_level((gpio_num_t)PIN_BTN_TOP) == 0) {
+                    wake_btn = EVENT_BTN_TOP;
+                    power_service_user_activity(POWER_WAKE_SRC_BTN_TOP);
+                    break;
+                }
+                /* 2026-12-05: güç tuşuna (PWRON) kısa basış da ekranı açar; 300 ms'de bir PMIC'e sorulur */
+                {
+                    static uint8_t s_pk = 0;
+                    if (++s_pk >= 3) {
+                        s_pk = 0;
+                        if (axp2101_pkey_short_pressed()) { evlog_add_async(EV_PWRKEY_SHORT, 0, 0); wake_btn = EVENT_BTN_BOTTOM; power_service_user_activity(POWER_WAKE_SRC_BTN_BOTTOM); break; }
+                    }
+                }
+                if (s_ui_kick) { s_ui_kick = false; break; }   /* yeni bildirim: banner çizilsin, ekran açılsın */
+                vTaskDelay(pdMS_TO_TICKS(100));
+            }
+            if (!s_locked) { esp_pm_lock_acquire(s_ui_cpu_lock); s_locked = true;
+                             app_manager_note_wake(wake_btn, esp_timer_get_time()); }   /* bayat tuş olayları / uyandıran bırakma */
+        }
+#endif
+#if defined(PWRKEY_LONG_OFF) && PWRKEY_LONG_OFF
+        pwrkey_service_gpio_poll();   /* yan tuş 3 sn basılı → kapatma */
+#endif
+        /* 2026-12-09: alt tuş = PMIC güç tuşu (PWRON). BSS138'siz kartlarda (Emin'in saati) GPIO10 bağlı değil; tuş
+         * yalnız PMIC'ten okunabilir. Ekran açıkken de 300 ms'de bir PMIC kısa basışı sorulur ve alt tuş olayı
+         * yayınlanır (Kontrol Merkezi). GPIO10'lu kartlarda aynı basış GPIO'dan da gelir → son 1,5 sn'de GPIO alt tuş
+         * olayı varsa PMIC'inki yok sayılır. */
+        {
+            static int64_t s_pk_son = 0;
+            const int64_t tn = esp_timer_get_time();
+            if (tn - s_pk_son >= 300000) {
+                s_pk_son = tn;
+                if (power_service_get_state() != POWER_STATE_DISPLAY_OFF && axp2101_pkey_short_pressed()) {
+                    if (tn - button_handler_last_bottom_us() > 1500000) {
+                        evlog_add_async(EV_PWRKEY_SHORT, 1, 0);
+                        event_bus_publish(EVENT_BTN_BOTTOM, 0);
+                    }
+                }
+            }
+        }
         vTaskDelay(pdMS_TO_TICKS(delay_ms));
 
         int64_t now = esp_timer_get_time();
@@ -530,10 +625,16 @@ static void task_ui(void* arg)
             }
             s_prev_beat_us = now;
             last_lvtick    = lvt;
-            ESP_LOGI(TAG, "[beat] heap=%lu lvgl=%%%d app=%d hmax=%lums stalls=%lu lvspd=%%%d %s",
+            /* 2026-12-06: uzun açık kalınca yavaşlama izi: zamanlayıcı sayısı, LVGL en büyük boş blok, parçalanma */
+            int ntmr = 0;
+            for (lv_timer_t* t = lv_timer_get_next(NULL); t && ntmr < 999; t = lv_timer_get_next(t)) ntmr++;
+            char dg[160];
+            ui_service_diag_line(dg, sizeof(dg));   /* 2026-12-07: akıcılık teşhisi (olay yolu, dokunma arası, uyanış) */
+            ESP_LOGI(TAG, "[beat] heap=%lu lvgl=%%%d frag=%%%d big=%luk tmr=%d app=%d hmax=%lums stalls=%lu lvspd=%%%d %s %s",
                      (unsigned long)esp_get_free_heap_size(),
-                     (int)m.used_pct, (int)app_manager_current_id(),
-                     (unsigned long)hmax_ms, (unsigned long)stall_cnt, lvspd, ts);
+                     (int)m.used_pct, (int)m.frag_pct, (unsigned long)(m.free_biggest_size / 1024), ntmr,
+                     (int)app_manager_current_id(),
+                     (unsigned long)hmax_ms, (unsigned long)stall_cnt, lvspd, ts, dg);
             hmax_ms = 0;
         }
     }
@@ -574,6 +675,10 @@ static void task_sensor(void* arg)
     }
 
     sensor_service_init();
+#if defined(NAR_SLEEP_LOG) && NAR_SLEEP_LOG
+    sleep_log_init();
+    fall_capture_init();
+#endif
 
     xEventGroupSetBits(s_boot_events, BOOT_SENSORS_READY);
 
@@ -584,8 +689,24 @@ static void task_sensor(void* arg)
     for (;;) {
         sensor_service_update();   // Read IMU, update step count, push events
         time_service_update();     // Sync RTC → system time if drift > threshold
+#if defined(IMU_FALL_DETECT) && IMU_FALL_DETECT
+        fall_service_tick();       // 2026-12-05: düşme algılama ekran kapalıyken de (eskiden LVGL zamanlayıcısı)
+#endif
+#if defined(NAR_SLEEP_LOG) && NAR_SLEEP_LOG
+        sleep_log_tick();          // 2026-12-05: uyku takibi adım 1 (FIFO 4 sn'de bir)
+#endif
 
         // 50ms sensor tick = 20Hz. Step counter algorithm needs ≥20Hz.
+#if defined(NAR_LIGHT_SLEEP)
+        /* Ekran kapalıyken 2 Hz yeter: adımları IMU'nun DMP'si sayar, APEX olayları INT1 ile gelir. */
+        if (power_service_get_state() == POWER_STATE_DISPLAY_OFF) {
+            uint32_t poll = power_service_off_poll_ms();
+#if defined(IMU_FALL_DETECT) && IMU_FALL_DETECT
+            if (fall_service_fast()) poll = 100;   /* düşme adayı / uyarı: 10 Hz ivme */
+#endif
+            vTaskDelay(pdMS_TO_TICKS(poll)); last_wake = xTaskGetTickCount(); continue;   /* bilek kaldırma tepkisi; pil profili */
+        }
+#endif
         vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(50));
     }
 }
@@ -605,15 +726,27 @@ static void task_power(void* arg)
     // Burada sadece power_service başlatılıyor.
     ESP_LOGI(TAG, "[Core1] Power service init (AXP2101 already initialized)");
     power_service_init();
+    power_service_set_task(xTaskGetCurrentTaskHandle());
+#if defined(NAR_LIGHT_SLEEP)
+    battery_profile_init();   /* 2026-12-05: Ayarlar → Battery; NVS'teki profil (varsayılan Dengeli) */
+#endif
 
     TickType_t last_wake = xTaskGetTickCount();
 
     for (;;) {
         power_service_update();   // Battery %, charge state, thermal → event_bus
+        evlog_flush();            // 2026-12-07: UI görevinin RAM'e bıraktığı olay kayıtları (uyanış) flash'a
 
         // 1s power check interval. PMIC IRQ line also triggers this via semaphore
         // in a real implementation (interrupt-driven approach preferred).
+#if defined(NAR_WRIST_RAISE) && NAR_WRIST_RAISE
+        /* 2026-12-05: hareket/eğim olayı gelince sensör görevi uyandırır (bilek kaldırma gecikmesi
+         * en fazla 1 s yerine yalnız sensör yoklama aralığı kadar). */
+        (void)last_wake;
+        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1000));
+#else
         vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(1000));
+#endif
     }
 }
 
@@ -633,18 +766,18 @@ static void task_power(void* arg)
 #define SYNC_WAKE_WIFI_TIMEOUT_S    15
 #define SYNC_WAKE_CHECK_TIMEOUT_S   60   /* sadece check için — install başlarsa ayrı bekleme */
 #define SYNC_WAKE_INSTALL_TIMEOUT_S 600  /* install başlarsa max 10 dk bekle (download + flash) */
-#define SYNC_WAKE_NEXT_INTERVAL_S   60   /* test için 60 sn, üretimde ~3600 */
+/* 2026-12-09: 60 sn test değeri kalmıştı → ilk derin uyku 6 sa (POWER_DEEP_SLEEP_SYNC_INTERVAL_S, platformio.ini)
+ * ama sonraki her uyanış 60 sn'de bir tam açılış + 15 sn bekleme yapıyordu (kargo kutusunda pil biterdi). Aynı değer. */
+#define SYNC_WAKE_NEXT_INTERVAL_S   POWER_DEEP_SLEEP_SYNC_INTERVAL_S
 
 static void task_sync_wake(void* arg)
 {
     (void)arg;
-    ESP_LOGI(TAG, "[sync_wake] task started — waiting for WiFi");
-
-    // 1) WiFi bağlanana kadar bekle (timeout).
-    for (int i = 0; i < SYNC_WAKE_WIFI_TIMEOUT_S * 2; i++) {
-        if (wifi_service_is_connected()) break;
-        vTaskDelay(pdMS_TO_TICKS(500));
-    }
+    ESP_LOGI(TAG, "[sync_wake] task started");
+    /* 2026-12-09: NAR_WIFI_LAZY derlemesinde açılışta Wi-Fi hiç başlatılmıyor; eskiden burada 15 sn boşuna
+     * bekleniyordu. Tercih kapalıysa ya da kayıtlı ağ yoksa Wi-Fi açılmadan hemen geri uyunur; varsa bağlanılır. */
+    if (wifi_service_get_user_preference() && !wifi_service_is_connected())
+        (void)wifi_service_connect(SYNC_WAKE_WIFI_TIMEOUT_S * 1000);
     if (!wifi_service_is_connected()) {
         ESP_LOGW(TAG, "[sync_wake] WiFi yok, geri uyu");
         power_service_enter_deep_sleep_with_timer(SYNC_WAKE_NEXT_INTERVAL_S);
@@ -710,8 +843,27 @@ static void task_sync_wake(void* arg)
 
 // ─── app_main ────────────────────────────────────────────────────────────────
 
+/* 2026-12-04 (performans teşhisi): iç RAM'i hangi servis tüketiyor? Açılışta adım adım kayıt. */
+static void memlog(const char* nerede)
+{
+    ESP_LOGI(TAG, "[mem] %-14s ic bos=%6u B  en buyuk=%6u B", nerede,
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+}
+
 extern "C" void app_main(void)
 {
+    ble_service_note_boot();   /* 2026-12-05: sıfırlanma nedeni geçmişi (btlog) */
+#if defined(NAR_LIGHT_SLEEP)
+    /* 2026-12-05: hafif uykuda CPU güç kesmesi için saklama belleği (MALLOC_CAP_RETENTION, iç DMA bölgesi)
+     * açılışın EN BAŞINDA ayrılır; esp_pm_configure (BLE'den sonra) çağrıldığında bu bölge dolu olduğu için
+     * "Failed to enable CPU power down" alınıyordu. Sonraki çağrı ayrılmış belleği yeniden kullanır. */
+    {
+        size_t ret_free = heap_caps_get_largest_free_block(MALLOC_CAP_RETENTION);
+        esp_err_t e = sleep_cpu_configure(true);
+        ESP_LOGI(TAG, "CPU uyku saklama bellegi: %s (en buyuk RETENTION blok %u B)", esp_err_to_name(e), (unsigned)ret_free);
+    }
+#endif
     /* ═══════════════════════════════════════════════════════════════════════
      * Wake verification öncesi rail restore zorunluluğu
      * ───────────────────────────────────────────────────────────────────────
@@ -792,12 +944,19 @@ extern "C" void app_main(void)
         ESP_LOGI(TAG, "Sync wake — all non-essential rails OFF (silent + low power)");
     }
 
+    /* 2026-12-04 (performans): çizim tamponları Wi-Fi/BLE iç RAM'i almadan önce ayrılır. */
+    if (!power_service_is_sync_wake()) ui_service_reserve_buffers();
+
     // 4. Monitor'ün bağlanması için kısa bekleme (debug; verify zaten geçti).
-    vTaskDelay(pdMS_TO_TICKS(2000));
+#ifndef BOOT_MONITOR_DELAY_MS
+#define BOOT_MONITOR_DELAY_MS 2000
+#endif
+    vTaskDelay(pdMS_TO_TICKS(BOOT_MONITOR_DELAY_MS));
 
     // ── Temel sistem başlatma (sıra önemli) ──────────────────────────────────
 
     ESP_ERROR_CHECK(init_nvs());
+    memlog("nvs");
 
     log_system_info();
 
@@ -809,6 +968,7 @@ extern "C" void app_main(void)
     // 6. Buton handler (gpio_install_isr_service burada yapılır;
     //    ICM42670 init'i de ISR ekleyecek)
     ESP_ERROR_CHECK(button_handler_init());
+    memlog("button_handler");
 
     // 6. RTC + zaman servisi — UI task app launch'tan önce ayarla
     {
@@ -821,6 +981,14 @@ extern "C" void app_main(void)
             ESP_LOGW(TAG, "PCF85063 RTC not found (err=0x%x) — using internal clock", rtc_ret);
         }
         time_service_init();
+        memlog("time_service");
+        (void)mic_service_codec_sleep();   /* 2026-12-06 güç: ES7210 kullanılmadıkça uykuda (docs/guc-kurallari.md) */
+        evlog_init();   /* 2026-12-05: kalıcı olay günlüğü (saat geçerli olduktan sonra) */
+        {
+            uint8_t on_src = 0, off_src = 0;
+            axp2101_power_reasons(&on_src, &off_src);
+            evlog_add(EV_BOOT, (uint8_t)esp_reset_reason(), (uint16_t)((on_src << 8) | off_src));
+        }
     }
 
     // 7. WiFi + NTP senkronu — kullanıcı tercihine saygı göster.
@@ -829,8 +997,29 @@ extern "C" void app_main(void)
     //    SNTP daemon yine her durumda kalkar — kullanıcı sonradan WiFi'yi
     //    elle açarsa NTP otomatik sync olur.
     {
+#if defined(NAR_WIFI_LAZY) && NAR_WIFI_LAZY
+        /* 2026-12-05: Wi-Fi açılışta başlatılmaz (~58 KB iç RAM). Yalnız ağ yığını + olay döngüsü (SNTP için);
+         * kullanıcı Ayarlar'dan Wi-Fi'yi açınca / kadran yüklemede wifi_service_connect kendisi başlatır. */
+        (void)esp_netif_init();
+        (void)esp_event_loop_create_default();
+        memlog("wifi_lazy");
+        const bool wifi_pref = false;
+        /* 2026-12-10: Wi-Fi düğmesi (Ayarlar / Kontrol Merkezi) artık tercihi gösteriyor. Tercih açıksa açılış bitince
+         * arka planda bir kez bilinen ağa bağlanılır (bağlanamazsa radyo kapanır, wifi_service_connect). Açılışı
+         * bekletmez; tercih kapalıysa radyoya hiç dokunulmaz. */
+        if (wifi_service_get_user_preference()) {
+            xTaskCreatePinnedToCore([](void*) {
+                vTaskDelay(pdMS_TO_TICKS(8000));
+                if (wifi_service_get_user_preference() && !wifi_service_is_connected() &&
+                    wifi_service_connect(8000) == ESP_OK) time_service_sync_from_ntp(8000);
+                vTaskDelete(NULL);
+            }, "wifi_acilis", 4096, NULL, 2, NULL, 0);
+        }
+#else
         wifi_service_init();
+        memlog("wifi_service");
         bool wifi_pref = wifi_service_get_user_preference();
+#endif
         if (wifi_pref) {
             esp_err_t wifi_ret = wifi_service_connect(8000);
             if (wifi_ret == ESP_OK) {
@@ -852,6 +1041,7 @@ extern "C" void app_main(void)
     // 8. Hava durumu servisi — Wi-Fi hazırsa arka planda çekmeye başlar.
     //    Core 1'de ayrı task; boot anında başlatılabilir (Wi-Fi'yi bekler).
     weather_service_init();
+    memlog("weather_service");
 
     // 9. OTA servisi — Software Updates ekranı bunu kullanır. init() sadece
     //    state hazırlığı yapar (mutex + boot validation), aktif iş yok;
@@ -859,31 +1049,19 @@ extern "C" void app_main(void)
     //    sessiz. esp_ota_mark_app_valid_cancel_rollback boot sonrası tetiklenir
     //    (rollback enabled olunca anti-crash-loop koruması).
     ota_service_init();
-#ifdef TRACKER_FEATURES
-    /* Takip (tasma) servisleri — LCD128 ve NAR derlemelerinde (platformio.ini
-     * -DTRACKER_FEATURES=1). AMOLED build'ı değişmez. */
-    /* GPS/GNSS (UART1, NMEA) — fix varsa telemetriye "gps" alanı eklenir,
-     * yoksa backend WiFi konumuna düşer. Modül yoksa sessizce boş bekler. */
-    gps_service_init();
+    memlog("ota_service");
     /* Piezo titreşim sensörü (PIEZO_PIN tanımlıysa) — aktiviteye darbe/dk katar */
     vibration_service_init();
-    /* Ham CAN (araç veri yolu): kimlik başına son frame tablosu; cihaz çözmez, telemetriye
-     * "can" alanı olarak gider. TWAI yalnız ENABLE_CAN=1 + transceiver + PIN_CAN_TX/RX ile;
-     * aksi hâlde tablo `can inject` komutuyla beslenir (donanımsız test). NAR'da 4/5 ekran
-     * hatları: can_twai_start hemen döner, kurulum ekran init'i bitince ayrı görevde yapılır. */
-    can_service_init();
-    {
-        esp_err_t ce = can_twai_start(can_service_bitrate());
-        if (ce == ESP_ERR_NOT_SUPPORTED) ESP_LOGI(TAG, "twai: derleme disi (ENABLE_CAN=0) - `can inject` ile besleyin");
-        else if (ce != ESP_OK)           ESP_LOGE(TAG, "twai baslatilamadi: %s", esp_err_to_name(ce));
-    }
-    /* Hareket durumu (IMU adım tempoundan + piezo) — tracker aktif/dinlenme modu buna bakar */
+    memlog("vibration_service");
+    /* Hareket durumu (IMU adım tempoundan + piezo) — kadran / sağlık ekranları okur */
     activity_service_init();
-    telemetry_service_init();
+    location_service_init();   /* 2026-12-07 Wi-Fi oda bulma: ayar + yerler (NVS → PSRAM); Wi-Fi BAŞLATMAZ */
+    memlog("activity_service");
     /* USB seri komut arayüzü — ekranları/uygulamaları dışarıdan sürme
      * (test/demo/otomasyon). Seri terminale 'help' yazın. */
     command_service_init();
-#endif
+    memlog("command_service");
+    mqtt_service_init();   /* 2026-12-07 MQTT: varsayılan kapalı (mqtt on); açıksa Wi-Fi'a bağlanır, sunucuya bağlanır */
     /* Arkaplan otomatik check timer'ı — auto_update setting açıkken
      * her 30 dakikada bir manifest sorar (boot+5dk ilk fire). Pencerede
      * (gece 00:00-06:00) UPDATE_AVAILABLE bulursa install_async + auto-
@@ -902,17 +1080,22 @@ extern "C" void app_main(void)
      * → Notification Source/Data Source subscribe → bildirim → store → UI. */
     if (!power_service_is_sync_wake()) {
         notification_store_init();
+        memlog("notification_store");
         ancs_service_init();
+        memlog("ancs_service");
         ble_service_set_connection_cb(
             [](uint16_t conn_handle, void* /*ud*/) {
                 ESP_LOGI(TAG, "BLE bonded — starting ANCS discovery");
                 ancs_service_on_connected(conn_handle);
+                cts_client_on_connected(conn_handle);    /* 2026-12-05: iPhone'dan saat */
             },
             [](uint16_t conn_handle, void* /*ud*/) {
                 ancs_service_on_disconnected(conn_handle);
+                cts_client_on_disconnected();
             },
             NULL);
         esp_err_t ble_err = ble_service_init();
+        memlog("ble_service");
         if (ble_err != ESP_OK) {
             ESP_LOGW(TAG, "BLE init failed (0x%x) — notifications disabled", ble_err);
         }
@@ -935,22 +1118,33 @@ extern "C" void app_main(void)
      * tekrar deep sleep. Display init için co5300_init bu task içinde
      * yapılıyordu; atlanırsa display SLPIN'de kalır (zaten deep sleep
      * prep'inde co5300_sleep(true) yapılmıştı). */
+#if defined(NAR_LIGHT_SLEEP)
+    light_sleep_setup();
+#endif
     const bool sync_wake = power_service_is_sync_wake();
     if (sync_wake) {
         ESP_LOGI(TAG, "Sync wake — UI task spawn SKIPPED (silent mode)");
     } else {
         r = xTaskCreatePinnedToCore(
             task_ui, "ui",
-            12288,                  // 12KB: LVGL + touch + app manager + SPIFFS first-boot format
+            10240,   /* 2026-12-06: en çok ~4 KB kullanıldı (bellek); Wi-Fi için iç RAM. Önceki 12 KB */                  // 12KB: LVGL + touch + app manager + SPIFFS first-boot format
             NULL, UI_TASK_PRIORITY, NULL,
             UI_TASK_CORE            // Core 0
         );
+        if (r != pdPASS) {
+            /* 2026-12-04: iç RAM yetmediyse erken ayrılan ikinci çizim tamponu bırakılıp yeniden denenir
+             * (açılış döngüsüne girmek yerine tek tamponla açılır). */
+            ESP_LOGW(TAG, "UI task spawn: ic RAM yetmedi, yedek cizim tamponu birakiliyor");
+            ui_service_release_spare_buffer();
+            r = xTaskCreatePinnedToCore(task_ui, "ui", 10240, NULL, UI_TASK_PRIORITY, NULL, UI_TASK_CORE);
+        }
         if (r != pdPASS) { ESP_LOGE(TAG, "UI task spawn FAILED — aborting boot"); abort(); }
+        memlog("ui_task");
     }
 
     r = xTaskCreatePinnedToCore(
         task_sensor, "sensor",
-        6144,                   // 6KB: I2C + NVS + float aritmetik
+        5120,   /* 2026-12-06: en çok ~2,1 KB kullanıldı (bellek); Wi-Fi için iç RAM */                   // 6KB: I2C + NVS + float aritmetik
         NULL, SENSOR_TASK_PRIORITY, NULL,
         SENSOR_TASK_CORE        // Core 1
     );
@@ -967,7 +1161,10 @@ extern "C" void app_main(void)
     /* Açılış donanım checklist'i — narrtos-board-selftest'in otomatik testleri,
      * sonuçlar YALNIZ seri monitöre basılır (ekrana çizilmez). Soğuk açılışta
      * bir kez; sessiz sync uyanışında ve deep sleep uyanışında çalışmaz. */
-    if (!sync_wake) {
+#ifndef NAR_BOOT_SELFTEST
+#define NAR_BOOT_SELFTEST 1
+#endif
+    if (!sync_wake && NAR_BOOT_SELFTEST) {
         selftest_service_start();
     }
 

@@ -38,7 +38,7 @@ static SemaphoreHandle_t s_mutex = NULL;
  * hat i2c_master_bus_reset ile kurtarılır. Cihaz tutamaçları adrese göre ilk kullanımda açılır. */
 static i2c_master_bus_handle_t s_bus = NULL;
 typedef struct { uint8_t addr; i2c_master_dev_handle_t h; } i2c_dev_slot_t;
-#define I2C_DEV_MAX 12
+#define I2C_DEV_MAX 24   /* 2026-12-14: dokunmatik yokken teshis 7 yedek adres ekliyor; 12 dolunca ES8311 (0x18) kayit alamiyordu */
 static i2c_dev_slot_t s_dev[I2C_DEV_MAX];
 static int s_ndev = 0;
 

@@ -7,8 +7,8 @@
 // Major bump (1.0.0) ileride hardware / API stabilize olunca yapılacak.
 #define OS_VERSION_MAJOR 1
 #define OS_VERSION_MINOR 5
-#define OS_VERSION_PATCH 0
-#define OS_VERSION_STR   "1.5.0"
+#define OS_VERSION_PATCH 1
+#define OS_VERSION_STR   "1.5.1"
 
 /* OS_VERSION_CODE — manifest karşılaştırma için tek tam sayı.
  *   0.1.0  → 100

@@ -1,50 +1,49 @@
 # NarRTOS Wear
 
-> 📖 **Başlamadan önce:** kurulum, derleme, karta yükleme, mimari, uygulama geliştirme ve sorun giderme adımlarının tamamı
-> **[NarRTOS Wear Wiki](https://www.corezzle.com/document-content/narrtos-wear-6)** sayfasında adım adım anlatılıyor.
-> Projeyi ilk kez kullanacaksanız oradan ilerleyin; bu README yalnız kısa bir özettir.
->
-> 📖 **Before you start:** installation, build, flashing, architecture and troubleshooting are covered step by step in the
-> **[NarRTOS Wear Wiki](https://www.corezzle.com/document-content/narrtos-wear-6)** (Turkish, with English pages under `docs/panel-content/en/`).
+**English** | [Türkçe](README.tr.md)
 
-**ESP32-S3 için açık kaynak gömülü işletim sistemi.** FreeRTOS çekirdeği üzerinde,
-LVGL 9 grafik kütüphanesiyle dokunmatik ekranlı akıllı cihazlar (giyilebilir cihazlar,
-izleme cihazları, kontrol panelleri) için eksiksiz bir çalışma ortamı.
+> 📖 **Before you start:** installation, build, flashing, architecture, app development and troubleshooting are covered
+> step by step in the **[NarRTOS Wear Wiki](https://www.corezzle.com/document-content/narrtos-wear-6)**.
+> If you are using the project for the first time, follow it from there; this README is only a short summary.
+> The documentation is in Turkish, with English pages under `docs/panel-content/en/`.
 
-*NarRTOS Wear is an open-source embedded OS for ESP32-S3 wearables: dual-core FreeRTOS,
-LVGL 9 UI, modular app framework, OTA updates, telemetry, BLE/USB command interface.
-Documentation is in Turkish (`docs/panel-content/`) with English versions under
-`docs/panel-content/en/`.*
+**Open-source embedded operating system for the ESP32-S3.** A complete runtime for smart devices with a
+touch screen (wearables, monitoring devices, control panels), built on the FreeRTOS kernel with the
+LVGL 9 graphics library.
 
-Kardeş proje: [NarRTOS Drive](https://github.com/corezzle/NarRTOS-Drive) (ekransız araç takip cihazı).
+Sister project: [NarRTOS Drive](https://github.com/corezzle/NarRTOS-Drive) (vehicle tracking device without a screen).
 
-## Ne sunar?
+## Where to buy
+
+Boards and kits for NarRTOS are available at the **[Corezzle Shop](https://shop.corezzle.com)**.
+
+## What it offers
 
 | | |
 |---|---|
-| **Çift çekirdekli görev mimarisi** | Arayüz çizimi ve sensör/servis işleri ayrı çekirdeklerde |
-| **Modüler uygulama çatısı** | Uygulamalar bir yaşam döngüsü arayüzüyle kaydolur (launcher, kadran, ayarlar, alarm, galeri, adım sayar, hava durumu, bildirimler, mağaza) |
-| **Olay tabanlı iletişim** | Hafif yayınla/abone ol veriyolu; servisler birbirini doğrudan çağırmaz |
-| **Hazır servisler** | Güç (AXP2101), zaman (RTC+NTP), WiFi, BLE (ANCS bildirim aynalama), ses, IMU (ICM-42670 APEX), OTA, telemetri |
-| **Kablosuz güncelleme** | A/B partisyonlu OTA; manifest tabanlı sürüm yönetimi |
-| **Telemetri + konumlandırma** | GPS olmadan WiFi tabanlı konum; MQTT ile sunucuya bildirim |
-| **Komut arayüzü** | USB seri veya BLE üzerinden aynı metin komutları (`help`) |
+| **Dual-core task architecture** | UI drawing and sensor/service work run on separate cores |
+| **Modular app framework** | Apps register through a lifecycle interface (launcher, watch face, settings, alarm, gallery, step counter, weather, notifications, store) |
+| **Event-based communication** | Lightweight publish/subscribe bus; services never call each other directly |
+| **Ready-made services** | Power (AXP2101), time (RTC+NTP), Wi-Fi, BLE (ANCS notification mirroring), audio, IMU (ICM-42670 APEX), OTA, telemetry |
+| **Over-the-air updates** | OTA with A/B partitions; manifest-based version management |
+| **Telemetry + positioning** | Wi-Fi based location without GPS; reports to a server over MQTT |
+| **Command interface** | The same text commands over USB serial or BLE (`help`) |
 
-## Desteklenen kartlar
+## Supported boards
 
-| PlatformIO ortamı | Donanım |
+| PlatformIO environment | Hardware |
 |---|---|
-| `nar_esp32s3_saat` | NAR-ESP32S3R16: ESP32-S3R16V, 32 MB flash, 2.06" AMOLED 410×502 (CO5300), dokunmatik, AXP2101 PMIC |
+| `nar_esp32s3_saat` | NAR-ESP32S3R16: ESP32-S3R16V, 32 MB flash, 2.06" AMOLED 410×502 (CO5300), touch, AXP2101 PMIC |
 
-v0.3.0'dan itibaren yalnız bu kart desteklenir. Eski deneme kartları (2.06" AMOLED geliştirme
-kartı, 1.8" AMOLED, 1.28" yuvarlak LCD) için son sürüm **v0.2.0**'dır.
+From v0.3.0 on, only this board is supported. The last release for the older test boards (2.06" AMOLED
+development board, 1.8" AMOLED, 1.28" round LCD) is **v0.2.0**.
 
-Pin haritaları `src/core/os_config.h` ve `pin.md` içinde; yeni bir karta taşıma
-`docs/panel-content/06-hardware-and-board-variants.md` sayfasında anlatılıyor.
+Pin maps are in `src/core/os_config.h` and `pin.md`; porting to a new board is described in
+`docs/panel-content/en/06-hardware-and-board-variants.md`.
 
-## Hızlı başlangıç
+## Quick start
 
-PlatformIO kuruluysa ve kart USB ile bağlıysa:
+With PlatformIO installed and the board connected over USB:
 
 ```bash
 git clone https://github.com/corezzle/NarRTOS-Wear.git
@@ -53,56 +52,56 @@ pio run -e nar_esp32s3_saat -t upload
 pio device monitor
 ```
 
-İlk kez kuruyorsanız `docs/panel-content/03-getting-started.md` (Python, PlatformIO ve VS Code
-kurulumundan ilk açılışa kadar adım adım). Tarayıcıdan, hiçbir program kurmadan yükleme
-için `docs/web-install/`.
+If this is your first setup, see `docs/panel-content/en/03-getting-started.md` (step by step, from installing
+Python, PlatformIO and VS Code to the first boot). To flash from the browser without installing anything,
+see `docs/web-install/`.
 
-OTA ve telemetri için bir sunucu adresi gerekir; `platformio.ini` içindeki
-`OTA_BACKEND_HOST` örnek bir yerel adres taşır, kendi sunucunuza göre değiştirin ya da
-cihazda `set backend http://<ip>:3001` komutuyla kalıcı olarak ayarlayın.
+OTA and telemetry need a server address. `OTA_BACKEND_HOST` in `platformio.ini` holds an example local
+address; change it for your own server, or set it permanently on the device with the
+`set backend http://<ip>:3001` command.
 
-## Belgeler
+## Documentation
 
-Wiki'nin kaynak dosyaları depoda:
+The wiki's source files are in the repository:
 
-- `docs/panel-content/` — tam belge seti (TR), `docs/panel-content/en/` (EN)
-- `docs/wiki/` — aynı içeriğin wiki biçimi; `docs/wiki-html/` tek dosya HTML sürüm
-- `docs/video/` — tanıtım ve eğitim videolarının kaynakları
-- `pin.md`, `esp32s3_power_map.md` — donanım referansı
+- `docs/panel-content/`: full documentation set (TR), `docs/panel-content/en/` (EN)
+- `docs/wiki/`: the same content in wiki form; `docs/wiki-html/`: single-file HTML version
+- `docs/video/`: sources of the introduction and tutorial videos
+- `pin.md`, `esp32s3_power_map.md`: hardware reference
 
-Başlıca konular: mimari, çekirdek ve servisler, uygulama geliştirme, kullanıcı arayüzü,
-komut arayüzü, telemetri ve konumlandırma, OTA, sunucu kurulumu, sorun giderme.
+Main topics: architecture, kernel and services, app development, user interface, command interface,
+telemetry and positioning, OTA, server setup, troubleshooting.
 
-## Dizin yapısı
+## Directory layout
 
 ```
-src/core/       app manager, event bus, OS tick, yapılandırma ve pin haritaları
-src/services/   güç, zaman, WiFi, BLE, OTA, telemetri, sensör, ses, komut, CAN, ...
-src/drivers/    ekran, dokunmatik, PMIC, IMU, RTC, ses kodek, CAN (TWAI)
-src/apps/       yerleşik uygulamalar
-src/assets/     fontlar, simgeler, logolar
-tools/          seri/BLE yardımcıları, ölçüm ve test betikleri
-scripts/        sürüm paketleyici (release.py), yardımcı betikler
-docs/           belgeler
+src/core/       app manager, event bus, OS tick, configuration and pin maps
+src/services/   power, time, Wi-Fi, BLE, OTA, telemetry, sensors, audio, commands, CAN, ...
+src/drivers/    display, touch, PMIC, IMU, RTC, audio codec, CAN (TWAI)
+src/apps/       built-in apps
+src/assets/     fonts, icons, logos
+tools/          serial/BLE helpers, measurement and test scripts
+scripts/        release packager (release.py), helper scripts
+docs/           documentation
 ```
 
-## Sürüm paketleme
+## Release packaging
 
-`scripts/release.py` her ortam için OTA imajı, tek dosya tam flash imajı ve tarayıcıdan
-yükleme manifestlerini üretir; `--upload` ile OTA sunucusuna gönderir
-(`OTA_ADMIN_TOKEN` ortam değişkeni gerekir).
+`scripts/release.py` produces, for each environment, the OTA image, a single-file full flash image and the
+browser flashing manifests; with `--upload` it sends them to the OTA server (requires the
+`OTA_ADMIN_TOKEN` environment variable).
 
-## Üçüncü taraf bileşenler
+## Third-party components
 
 - [ESP-IDF](https://github.com/espressif/esp-idf) (Apache-2.0)
 - [LVGL 9](https://github.com/lvgl/lvgl) (MIT)
-- Nunito ve Rubik yazı tipleri (SIL Open Font License)
-- Ekran sürücülerindeki başlatma dizileri panel üreticilerinin referans örneklerinden alınmıştır.
+- Nunito and Rubik fonts (SIL Open Font License)
+- The initialization sequences in the display drivers are taken from the panel manufacturers' reference examples.
 
-## Lisans
+## License
 
-Apache License 2.0. Ayrıntı için `LICENSE` ve `NOTICE` dosyalarına bakın.
-Kodu kullanırken, değiştirirken ve dağıtırken telif satırını ve lisans metnini korumanız yeterlidir.
+Apache License 2.0. See the `LICENSE` and `NOTICE` files for details.
+When you use, modify or distribute the code, keeping the copyright line and the license text is enough.
 
 ---
 

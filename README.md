@@ -16,9 +16,10 @@ LVGL 9 graphics library.
 
 Sister project: [NarRTOS Drive](https://github.com/corezzle/NarRTOS-Drive) (vehicle tracking device without a screen).
 
-## Where to buy
+## Where to buy · Website
 
 Boards and kits for NarRTOS are available at the **[Corezzle Shop](https://shop.corezzle.com)**.
+For more about Corezzle and our products, visit **[corezzle.com](https://www.corezzle.com/en)**.
 
 ## What it offers
 

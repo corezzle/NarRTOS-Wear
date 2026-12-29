@@ -5,7 +5,7 @@ Girdi : <proje>/out/narrtos-<proje>.mp4 (render), <proje>/out/meta.json (build.p
 import json, sys, os, subprocess
 proj = sys.argv[1]; out = os.path.join(proj, "out")
 meta = json.load(open(os.path.join(out, "meta.json"), encoding="utf-8")); yt = meta.get("youtube", {})
-BGM = "bgm/ambient.wav"; CHIME = os.path.expanduser("~/.claude/skills/media-use/audio/assets/sfx/chime.mp3")
+BGM = "bgm/ambient.wav"; CHIME = os.environ.get("CHIME", "sfx/chime.mp3")
 BGM_DB = -13   # müzik seviyesi (~-33 LUFS; seslendirme gelince -18 yapılır)
 
 def ts(sec, srt=False):

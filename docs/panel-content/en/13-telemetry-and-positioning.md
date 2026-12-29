@@ -73,7 +73,7 @@ The device sends raw data; the server embeds the location resolution into the sa
 
 ```
 {
-  "device_id":        "E4B063A764CC",
+  "device_id":        "3C6EF1A0B2C4",
   "wifi_rssi":        -55,
   "wifi":             [ {"mac": "A4:B1:C2:D3:E4:F5", "rssi": -53}, ... ],
   "uptime_s":         887,
@@ -130,7 +130,7 @@ Telemetry and positioning are **headless background services**. There is no appl
 The only visible output on the device side is the serial log:
 
 ```
-I (12034) telemetry: init OK (device_id=E4B063A764CC)
+I (12034) telemetry: init OK (device_id=3C6EF1A0B2C4)
 I (12040) telemetry: telemetry loop started (period=60 s, url=...)
 I (72118) telemetry: wifi scan refreshed: 7 AP
 I (132204) telemetry: report sent (HTTP 200, rssi=-53)

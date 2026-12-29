@@ -226,7 +226,7 @@ esp_err_t axp2101_init(void)
      * yerde 0x22 bit1'i yeniden acma; hat onarilsa bile karar degismeden dokunma. */
     (void)axp_set_bit(0x22, 0x02, false);
 
-    /* 2026-11-20 (Emin): sarj regulatoru acik. REG 0x18 bit1 = sarj etkin (XPowersLib AXP2101 eslemesi).
+    /* 2026-11-20: sarj regulatoru acik. REG 0x18 bit1 = sarj etkin (XPowersLib AXP2101 eslemesi).
      * Bir gun kapatildi (pilsiz acilmama icin), ise yaramadi: pilsiz kartta ESP hic baslamiyor, sorun yazilimdan once.
      * Pil takiliyken PMIC hic kapanmadigi icin eski "kapali" ayari register'da kalir; bu yuzden acikca yeniden acilir. */
     (void)axp_set_bit(0x18, 0x02, true);
@@ -272,7 +272,7 @@ esp_err_t axp2101_init(void)
     //   - Fresh boot: hep ON → touch/IMU/RTC çalışır.
     //   - Sync wake: main.cpp handle_wakeup_reason sonrası tekrar OFF yapar
     //     (silent mode + battery saving).
-    /* 2026-10-30 (Emin + Claude): dev kit şematiğinde ALDO4 = ICM-42670 **VDDIO**
+    /* 2026-10-30: dev kit şematiğinde ALDO4 = ICM-42670 **VDDIO**
      * (VDD = VCC3V3); I²C pull-up'ları A3V3 3,3 V. VDDIO 1,8 V iken IMU'nun
      * SDA/SCL girişleri sürekli VDDIO+1,5 V gördü → üç IMU 3-5 dakikada pinlerini
      * kaybedip hattı kelepçeledi (SCL ≈0 V). ALDO4 bu yüzden 3,3 V'a alındı

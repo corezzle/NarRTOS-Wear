@@ -35,7 +35,7 @@ static void telemetry_task(void* arg) {
 
 ```json
 {
-  "device_id":        "E4B063A764CC",
+  "device_id":        "3C6EF1A0B2C4",
   "wifi_rssi":        -55,
   "wifi":             [ {"mac":"A4:B1:C2:D3:E4:F5", "rssi":-53}, ... ],
   "uptime_s":         887,
@@ -130,7 +130,7 @@ Backend, raporu bir mesaj kuyruğuna (RabbitMQ) publish eder:
 ```json
 {
   "deviceType": "TRACKER",              // genel izleme cihazı tipi
-  "imei": "E4B063A764CC",
+  "imei": "3C6EF1A0B2C4",
   "dateTime": "2026-07-21T01:46:48Z",
   "latitude": 41.0289898,               // yalnızca gerçek çözüm; yoksa 0
   "longitude": 29.2229154,

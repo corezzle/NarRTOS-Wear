@@ -193,8 +193,10 @@ Every definition is `#ifndef`-guarded, meaning it can be overridden from `platfo
 
 ```
 build_flags =
-    '-DOTA_BACKEND_HOST="http://192.168.1.50:3001"'
+    '-DOTA_BACKEND_HOST="http://ota.example.com:3001"'
 ```
+
+`ota.example.com` is only an example; write the address of your own update server.
 
 ## Next steps
 

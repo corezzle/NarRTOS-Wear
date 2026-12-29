@@ -26,3 +26,7 @@ third_party/esp_lvgl_port — Espressif Systems, Apache License 2.0.
 
 third_party/noto-emoji — Google LLC, SIL Open Font License 1.1.
   See third_party/noto-emoji/LICENSE.
+
+third_party/fonts — Montserrat, Poppins, Nunito and Rubik fonts,
+  SIL Open Font License 1.1. See third_party/fonts/OFL.txt for the
+  copyright holders and the license text.

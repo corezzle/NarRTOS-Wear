@@ -279,7 +279,7 @@ Backend raporu `amq.direct` exchange üzerinden durable kuyruklara publish eder.
 ```
 {
   "deviceType": "TRACKER",              // genel izleme cihazı tipi
-  "imei": "E4B063A764CC",
+  "imei": "3C6EF1A0B2C4",
   "dateTime": "2026-07-21T01:46:48Z",
   "latitude": 41.0289898,               // yalnızca gerçek çözüm; yoksa 0
   "longitude": 29.2229154,
@@ -331,7 +331,7 @@ curl -s -H "Authorization: Bearer $ADMIN_TOKEN" \
 # 3) Sahte bir rapor gönderin; cihaz beklemeden boru hattını test eder
 curl -s -X POST http://localhost:3001/api/wear-os/telemetry \
   -H "Content-Type: application/json" \
-  -d '{"device_id":"E4B063A764CC","wifi_rssi":-53,
+  -d '{"device_id":"3C6EF1A0B2C4","wifi_rssi":-53,
        "wifi":[{"mac":"A4:B1:C2:D3:E4:F5","rssi":-53}],
        "uptime_s":887,"firmware_version":"1.4.81","heap_free":970288}'
 ```

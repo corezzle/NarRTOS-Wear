@@ -587,7 +587,7 @@ static void task_ui(void* arg)
 #if defined(PWRKEY_LONG_OFF) && PWRKEY_LONG_OFF
         pwrkey_service_gpio_poll();   /* yan tuş 3 sn basılı → kapatma */
 #endif
-        /* 2026-12-09: alt tuş = PMIC güç tuşu (PWRON). BSS138'siz kartlarda (Emin'in saati) GPIO10 bağlı değil; tuş
+        /* 2026-12-09: alt tuş = PMIC güç tuşu (PWRON). BSS138'siz kartlarda GPIO10 bağlı değil; tuş
          * yalnız PMIC'ten okunabilir. Ekran açıkken de 300 ms'de bir PMIC kısa basışı sorulur ve alt tuş olayı
          * yayınlanır (Kontrol Merkezi). GPIO10'lu kartlarda aynı basış GPIO'dan da gelir → son 1,5 sn'de GPIO alt tuş
          * olayı varsa PMIC'inki yok sayılır. */

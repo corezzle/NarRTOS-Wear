@@ -68,7 +68,7 @@
     {
       "step": "4",
       "title": "Rapor anatomisi",
-      "code": "// Cihazın gönderdiği ham rapor:\n{\n  \"device_id\": \"E4B063A764CC\",\n  \"wifi_rssi\": -55,\n  \"wifi\": [ {\"mac\": \"A4:B1:C2:D3:E4:F5\", \"rssi\": -53}, ... ],\n  \"uptime_s\": 887,\n  \"firmware_version\": \"1.4.81\",\n  \"heap_free\": 970288\n}\n// Sunucunun aynı kayda gömdüğü konum:\n\"geo\": {\n  \"lat\": 41.0289898, \"lng\": 29.2229154,\n  \"accuracy_m\": 18.9,\n  \"fallback\": null,        // null = GERÇEK WiFi çözümü; \"ipf\" = IP tahmini\n  \"provider\": \"www.googleapis.com\"\n}",
+      "code": "// Cihazın gönderdiği ham rapor:\n{\n  \"device_id\": \"3C6EF1A0B2C4\",\n  \"wifi_rssi\": -55,\n  \"wifi\": [ {\"mac\": \"A4:B1:C2:D3:E4:F5\", \"rssi\": -53}, ... ],\n  \"uptime_s\": 887,\n  \"firmware_version\": \"1.4.81\",\n  \"heap_free\": 970288\n}\n// Sunucunun aynı kayda gömdüğü konum:\n\"geo\": {\n  \"lat\": 41.0289898, \"lng\": 29.2229154,\n  \"accuracy_m\": 18.9,\n  \"fallback\": null,        // null = GERÇEK WiFi çözümü; \"ipf\" = IP tahmini\n  \"provider\": \"www.googleapis.com\"\n}",
       "captions": [
         "Cihaz ham veriyi gönderir; sunucu konum çözümünü aynı kayda ekler.",
         "fallback alanı null ise gerçek bir WiFi çözümüdür. Değeri ipf ise IP adresine dayalı bir tahmindir."
@@ -104,7 +104,7 @@
     {
       "step": "8",
       "title": "Cihazda ekranı yoktur",
-      "code": "I (12034)  telemetry: init OK (device_id=E4B063A764CC)\nI (12040)  telemetry: telemetry loop started (period=60 s, url=...)\nI (72118)  telemetry: wifi scan refreshed: 7 AP\nI (132204) telemetry: report sent (HTTP 200, rssi=-53)",
+      "code": "I (12034)  telemetry: init OK (device_id=3C6EF1A0B2C4)\nI (12040)  telemetry: telemetry loop started (period=60 s, url=...)\nI (72118)  telemetry: wifi scan refreshed: 7 AP\nI (132204) telemetry: report sent (HTTP 200, rssi=-53)",
       "captions": [
         "Telemetri ve konumlandırma arka planda çalışan servislerdir; saatte bunları gösteren bir uygulama yoktur. Tek görünür çıktı seri günlüğüdür.",
         "Hava Durumu uygulamasındaki şehir bu değildir. O, weather_service'in IP tabanlı konum sonucudur ve hassasiyeti kilometrelerle ölçülür."

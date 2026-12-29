@@ -51,7 +51,8 @@
 // Backend: corezzle-wearos-backend (Express + MikroORM + Postgres wear_os schema).
 // Lokalde Mac LAN IP'si üzerinden HTTP, prod'da public domain + HTTPS.
 #ifndef OTA_BACKEND_HOST
-#define OTA_BACKEND_HOST "http://192.168.1.50:3001"
+/* Placeholder: set your own update server (platformio.ini -DOTA_BACKEND_HOST=...). */
+#define OTA_BACKEND_HOST "http://ota.example.com:3001"
 #endif
 
 /* Manifest endpoint — runtime'da device_id (12-hex MAC) ve current version

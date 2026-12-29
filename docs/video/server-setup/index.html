@@ -206,7 +206,7 @@ npm start                # -&gt; corezzle-wearos-backend running on port 3001
         <div class="left"><div class="steptitle">Mesaj kuyrukları</div></div><div class="stepmeta">14 / 16</div>
         <div class="shot code small" id="s14-shot" style="left:80px;top:215px;width:1540px;min-height:300px;max-height:630px"><pre>{
   &quot;deviceType&quot;: &quot;TRACKER&quot;,
-  &quot;imei&quot;: &quot;E4B063A764CC&quot;,
+  &quot;imei&quot;: &quot;3C6EF1A0B2C4&quot;,
   &quot;dateTime&quot;: &quot;2026-07-21T01:46:48Z&quot;,
   &quot;latitude&quot;: 41.0289898,        // yalnızca gerçek çözüm; yoksa 0
   &quot;longitude&quot;: 29.2229154,
@@ -235,7 +235,7 @@ curl -s -H &quot;Authorization: Bearer $ADMIN_TOKEN&quot; \
 # 3) Sahte bir rapor gönderin; cihaz beklemeden boru hattını test eder
 curl -s -X POST http://localhost:3001/api/wear-os/telemetry \
   -H &quot;Content-Type: application/json&quot; \
-  -d &#x27;{&quot;device_id&quot;:&quot;E4B063A764CC&quot;,&quot;wifi_rssi&quot;:-53,
+  -d &#x27;{&quot;device_id&quot;:&quot;3C6EF1A0B2C4&quot;,&quot;wifi_rssi&quot;:-53,
        &quot;wifi&quot;:[{&quot;mac&quot;:&quot;A4:B1:C2:D3:E4:F5&quot;,&quot;rssi&quot;:-53}],
        &quot;uptime_s&quot;:887,&quot;firmware_version&quot;:&quot;1.4.81&quot;,&quot;heap_free&quot;:970288}&#x27;</pre></div>
         <div class="caps"><div class="cap" id="s16-c0">Üçüncü komuttan sonra panelin Telemetri sekmesinde yeni bir satır görünmelidir.</div><div class="cap" id="s16-c1">Konum sütunu boşsa sağlayıcı erişim noktalarını tanımamıştır. Gri koordinat, IP tahmini demektir.</div></div>

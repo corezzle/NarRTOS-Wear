@@ -2,7 +2,7 @@
  * @file mqtt_service.cpp
  * @brief Bkz. mqtt_service.h ve docs/mqtt-plani.md (2026-12-07, 2. sürüm konu düzeni).
  *
- * Yöntem: ESP-IDF esp-mqtt (MQTT 3.1.1, OASIS 2014). Bütün abonelikler QoS 1 (şirket RabbitMQ 3.12'de QoS 0 abonelik
+ * Yöntem: ESP-IDF esp-mqtt (MQTT 3.1.1, OASIS 2014). Bütün abonelikler QoS 1 (RabbitMQ 3.12 MQTT eklentisinde QoS 0 abonelik
  * `resources_missing` ile reddediliyor, plan §7).
  *  - İmza seti (`tesis/<t>/imzalar`, saklı, ≤ 20 KB) mqtt görevinde PSRAM tampona parça parça birleştirilir; yönetici
  *    görevinde işlenir: sürüm NVS'tekinden büyükse önce sette olmayan yerler silinir (tam liste kararı, plan §8),

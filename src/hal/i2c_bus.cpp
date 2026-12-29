@@ -160,7 +160,7 @@ static void i2c_bus_recover(void)
  * yuvasında SDA girişe alınır (çekişme yok) ve ACK okunup loglanır. Önce
  * ALDO1 gerilimi 3,3 V (0x92=0x1C), sonra LDO'lar açık (0x90=0xFF).
  *
- * 2026-10-30 akşam (Emin ölçümü): A3V3 3,3 V, SCL direncin iki yanında 3,3 V,
+ * 2026-10-30 akşam (kart ölçümü): A3V3 3,3 V, SCL direncin iki yanında 3,3 V,
  * SDA direnç öncesi 3,3 V / sonrası 0,8 V → SDA'yı bir köle pini diyot eşiğinde
  * kilitliyor; SCL sağlam. Hasar yalnız kölelerin sürdüğü hatta. 40 mA
  * (GPIO_DRIVE_CAP_3) push-pull, beslemesiz çipi ESD diyotu üzerinden besler ve

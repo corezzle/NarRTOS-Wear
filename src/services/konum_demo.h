@@ -1,7 +1,7 @@
 #pragma once
 /**
  * @file konum_demo.h
- * @brief Konum Planlayıcı (GitLab corezzle-electronics/konum-planlayici) için saat çıktısı (2026-12-06).
+ * @brief Konum Planlayıcı için saat çıktısı (2026-12-06).
  *
  * Uygulama USB seri porttan şu satırları okur (TASARIM.md §10):
  *   [demo] KT <ms> - <n> <bssid12>:<rssi>:<kanal> ...          Wi-Fi taraması

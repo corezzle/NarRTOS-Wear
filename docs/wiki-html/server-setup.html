@@ -420,7 +420,7 @@ GEOLOCATE_KEY=&lt;api-key&gt;</code></pre>
     <summary>Yayınlanan mesaj formatı</summary>
 <pre><code>{
   <span class="c-key">"deviceType"</span>: <span class="c-str">"TRACKER"</span>,              <span class="c-cmt">// genel izleme cihazı tipi</span>
-  <span class="c-key">"imei"</span>: <span class="c-str">"E4B063A764CC"</span>,
+  <span class="c-key">"imei"</span>: <span class="c-str">"3C6EF1A0B2C4"</span>,
   <span class="c-key">"dateTime"</span>: <span class="c-str">"2026-07-21T01:46:48Z"</span>,
   <span class="c-key">"latitude"</span>: <span class="c-num">41.0289898</span>,               <span class="c-cmt">// yalnızca gerçek çözüm; yoksa 0</span>
   <span class="c-key">"longitude"</span>: <span class="c-num">29.2229154</span>,
@@ -480,7 +480,7 @@ curl -s -H <span class="c-str">"Authorization: Bearer $ADMIN_TOKEN"</span> \
 <span class="c-cmt"># 3) Sahte bir rapor gönderin; cihaz beklemeden boru hattını test eder</span>
 curl -s -X POST http://localhost:3001/api/wear-os/telemetry \
   -H <span class="c-str">"Content-Type: application/json"</span> \
-  -d <span class="c-str">'{"device_id":"E4B063A764CC","wifi_rssi":-53,
+  -d <span class="c-str">'{"device_id":"3C6EF1A0B2C4","wifi_rssi":-53,
        "wifi":[{"mac":"A4:B1:C2:D3:E4:F5","rssi":-53}],
        "uptime_s":887,"firmware_version":"1.4.81","heap_free":970288}'</span></code></pre>
 

@@ -193,8 +193,10 @@ Tüm tanımlar `#ifndef` korumalıdır, yani `platformio.ini`'den derleme bayra�
 
 ```
 build_flags =
-    '-DOTA_BACKEND_HOST="http://192.168.1.50:3001"'
+    '-DOTA_BACKEND_HOST="http://ota.example.com:3001"'
 ```
+
+`ota.example.com` yalnız örnektir; kendi güncelleme sunucunuzun adresini yazın.
 
 ## Sonraki adımlar
 

@@ -144,7 +144,7 @@
     {
       "step": "10",
       "title": "Mesaj kuyrukları",
-      "code": "{\n  \"deviceType\": \"TRACKER\",\n  \"imei\": \"E4B063A764CC\",\n  \"dateTime\": \"2026-07-21T01:46:48Z\",\n  \"latitude\": 41.0289898,        // yalnızca gerçek çözüm; yoksa 0\n  \"longitude\": 29.2229154,\n  \"locationAccuracy\": 18.9,\n  \"gsmSignalQuality\": 20,\n  \"wifi\": [ {\"mac\": \"...\", \"dbms\": -53}, ... ],\n  \"softwareVersion\": \"1.4.81\",\n  \"battery\": null\n}",
+      "code": "{\n  \"deviceType\": \"TRACKER\",\n  \"imei\": \"3C6EF1A0B2C4\",\n  \"dateTime\": \"2026-07-21T01:46:48Z\",\n  \"latitude\": 41.0289898,        // yalnızca gerçek çözüm; yoksa 0\n  \"longitude\": 29.2229154,\n  \"locationAccuracy\": 18.9,\n  \"gsmSignalQuality\": 20,\n  \"wifi\": [ {\"mac\": \"...\", \"dbms\": -53}, ... ],\n  \"softwareVersion\": \"1.4.81\",\n  \"battery\": null\n}",
       "captions": [
         "amq.direct üzerinden iki kalıcı kuyruk beslenir. live-data-queue her raporda, location-data-queue yalnızca gerçek bir konum çözümü olduğunda mesaj alır.",
         "VTS_ENABLED değeri true olmadıkça iletim deneme modunda çalışır. Araca özgü alanlar (CAN, yakıt) bilinçli olarak yoktur."
@@ -161,7 +161,7 @@
     {
       "step": "12",
       "title": "Kurulumu doğrulama",
-      "code": "# 1) Panel açılıyor mu\ncurl -s -o /dev/null -w \"%{http_code}\\n\" http://localhost:3001/admin/\n# 2) Admin yetkisi çalışıyor mu (boş liste de olsa 200)\ncurl -s -H \"Authorization: Bearer $ADMIN_TOKEN\" \\\n     http://localhost:3001/api/wear-os/telemetry\n# 3) Sahte bir rapor gönderin; cihaz beklemeden boru hattını test eder\ncurl -s -X POST http://localhost:3001/api/wear-os/telemetry \\\n  -H \"Content-Type: application/json\" \\\n  -d '{\"device_id\":\"E4B063A764CC\",\"wifi_rssi\":-53,\n       \"wifi\":[{\"mac\":\"A4:B1:C2:D3:E4:F5\",\"rssi\":-53}],\n       \"uptime_s\":887,\"firmware_version\":\"1.4.81\",\"heap_free\":970288}'",
+      "code": "# 1) Panel açılıyor mu\ncurl -s -o /dev/null -w \"%{http_code}\\n\" http://localhost:3001/admin/\n# 2) Admin yetkisi çalışıyor mu (boş liste de olsa 200)\ncurl -s -H \"Authorization: Bearer $ADMIN_TOKEN\" \\\n     http://localhost:3001/api/wear-os/telemetry\n# 3) Sahte bir rapor gönderin; cihaz beklemeden boru hattını test eder\ncurl -s -X POST http://localhost:3001/api/wear-os/telemetry \\\n  -H \"Content-Type: application/json\" \\\n  -d '{\"device_id\":\"3C6EF1A0B2C4\",\"wifi_rssi\":-53,\n       \"wifi\":[{\"mac\":\"A4:B1:C2:D3:E4:F5\",\"rssi\":-53}],\n       \"uptime_s\":887,\"firmware_version\":\"1.4.81\",\"heap_free\":970288}'",
       "captions": [
         "Üçüncü komuttan sonra panelin Telemetri sekmesinde yeni bir satır görünmelidir.",
         "Konum sütunu boşsa sağlayıcı erişim noktalarını tanımamıştır. Gri koordinat, IP tahmini demektir."

@@ -177,7 +177,7 @@ pio run -e esp32s3_wearable -t upload</code></pre>
       <p>Sistemin tek merkezi yapılandırma dosyası <code>src/core/os_config.h</code>: sürüm, pin haritası, görev çekirdeği/öncelikleri, ekran tamponu, dış servis adresleri.</p>
       <p>Tüm tanımlar <code>#ifndef</code> korumalıdır, yani <code>platformio.ini</code>&#x27;den derleme bayrağıyla ezilebilir:</p>
       <pre><code>build_flags =
-    &#x27;-DOTA_BACKEND_HOST=<span class="c-str">&quot;http://192.168.1.50:3001&quot;</span>&#x27;</code></pre>
+    &#x27;-DOTA_BACKEND_HOST=<span class="c-str">&quot;http://ota.example.com:3001&quot;</span>&#x27;</code></pre>
       <h3>Sonraki adımlar</h3>
       <ul><li>Sistemin nasıl çalıştığını anlamak → Mimari</li><li>Kendi uygulamanızı yazmak → Uygulama Geliştirme</li><li>Cihazı uzaktan sürmek → Komut Arayüzü</li><li>Takıldıysanız → Sorun Giderme</li></ul>
 

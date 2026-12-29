@@ -1,5 +1,5 @@
 /*
- * nar_boot_pmic.c: ikinci asama onyukleyici kancasi (2026-11-20, Emin).
+ * nar_boot_pmic.c: ikinci asama onyukleyici kancasi (2026-11-20).
  *
  * Sorun: NAR kartlarindaki AXP2101 (kimlik 0x47) fabrika (EFUSE) degerleriyle aciliyor:
  *   REG 0x15 VINDPM = 0x09 (4,60 V), REG 0x16 giris akim limiti = 0x01 (500 mA).

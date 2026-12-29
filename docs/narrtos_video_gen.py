@@ -361,7 +361,7 @@ def s10_telemetri():
         if i % 2 == 1:
             d.rectangle((box[0] + 2, y, box[2] - 2, y + RH), fill=(15, 52, 44))
         cy = y + RH // 2
-        d.text((140, cy), "E4B063A764CC", font=F(MONO, 30), fill=INK, anchor="lm")
+        d.text((140, cy), "3C6EF1A0B2C4", font=F(MONO, 30), fill=INK, anchor="lm")
         d.text((470, cy), ts, font=F(AR, 30), fill=INK, anchor="lm")
         d.text((760, cy), rssi, font=F(MONO, 30), fill=INK, anchor="lm")
         if real:
